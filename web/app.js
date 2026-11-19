@@ -154,8 +154,13 @@ function liveQuoteHtml(quote) {
   if (!quote || quote.price == null) return '<div class="kdj-live-quote muted">现价：等待实时报价</div>';
   const change = intradayChangeText({ close: quote.price, change_ratio: quote.change_ratio, previous_close: quote.previous_close });
   const label = quote.stale ? "参考价" : "现价";
+  const rangePrice = value => Number.isFinite(value) && value > 0 ? value.toFixed(2) : "—";
   return `<div class="kdj-live-quote">
-    <span>${label} <strong>${Number(quote.price).toFixed(2)}</strong>${change}</span>
+    <span class="quote-prices">
+      <span>${label} <strong>${Number(quote.price).toFixed(2)}</strong></span>
+      <span class="quote-range"><span>最高 ${rangePrice(quote.high)}</span><span>最低 ${rangePrice(quote.low)}</span></span>
+      ${change}
+    </span>
     <small class="${quote.stale ? "high" : "muted"}">${quote.status_label} · 行情 ${quote.quote_time || "未知"}</small>
   </div>`;
 }
@@ -271,8 +276,7 @@ function renderChartHint(data, currentSymbol) {
   const thresholdSource = symbolLatest["1d_est"] || symbolLatest["1d"] || Object.values(symbolLatest)[0] || {};
   const thresholds = kdjThresholds(thresholdSource, data);
   const name = thresholdSource.name || currentSymbol || "当前股票";
-  const pointHint = currentSymbol === "002179" ? "；10分钟图每根K线上方显示K值，悬停或点按可查看精确价格。" : "。";
-  hint.innerHTML = `${name}(${currentSymbol || "-"})：红点 = K≥${thresholds.sell} 超买/卖出阈值 · 绿点 = K≤${thresholds.buy} 超卖/买入阈值${thresholds.auto ? "（个股最优参数）" : "（默认参数，暂无个股寻优结果）"}${pointHint}`;
+  hint.innerHTML = `${name}(${currentSymbol || "-"})：红点 = K≥${thresholds.sell} 超买/卖出阈值 · 绿点 = K≤${thresholds.buy} 超卖/买入阈值${thresholds.auto ? "（个股最优参数）" : "（默认参数，暂无个股寻优结果）"}。10分钟图每根K线上方显示K值，悬停或点按可查看精确价格。`;
 }
 
 function chartPointReadout(point) {
@@ -336,7 +340,7 @@ function renderCharts(data) {
       return `<line x1="${padding}" y1="${gy}" x2="${width - padding}" y2="${gy}" stroke="${CHART.grid}" stroke-width="1" />
               <text x="8" y="${gy + 4}" fill="${CHART.text}" font-size="11">${gv}</text>`;
     }).join("");
-    const showPointValues = currentSymbol === "002179" && timeframe === "10m";
+    const showPointValues = timeframe === "10m";
     const candles = points.map((point, index) => {
       const cx = x(index);
       const color = point.close >= point.open ? CHART.up : CHART.down;

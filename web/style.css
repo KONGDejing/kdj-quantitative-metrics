@@ -330,6 +330,19 @@ button.band-period-btn.active {
 }
 .kdj-live-quote strong { font-size: 21px; }
 .kdj-live-quote small { font-size: 11px; }
+.quote-prices {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.quote-range {
+  display: grid;
+  color: var(--ink-2);
+  font-size: 11px;
+  line-height: 1.3;
+}
 
 .price-change { font-size: 12px; }
 
