@@ -254,10 +254,10 @@ def _run_axera(
     }
     payload = {
         "model": model,
-        "max_tokens": 100 if health else 4000,
+        "max_tokens": 1024 if health else 4000,
         "messages": [{"role": "user", "content": prompt}],
     }
-    timeouts = [10] if health else AXERA_RETRY_TIMEOUTS
+    timeouts = [30] if health else AXERA_RETRY_TIMEOUTS
     started = time.monotonic()
     last_error = "unknown"
 
@@ -271,9 +271,13 @@ def _run_axera(
             )
             response.raise_for_status()
             result = response.json()
-            review = _parse_structured(
-                result["content"][0]["text"], validator or _validate_review
-            )
+            blocks = result.get("content")
+            raw = "".join(
+                block["text"] for block in blocks
+                if isinstance(block, dict) and block.get("type", "text") == "text"
+                and isinstance(block.get("text"), str)
+            ) if isinstance(blocks, list) else ""
+            review = _parse_structured(raw, validator or _validate_review)
             if review:
                 return {
                     "ok": True,
@@ -282,7 +286,12 @@ def _run_axera(
                     "latency_ms": int((time.monotonic() - started) * 1000),
                     "error": None,
                 }
-            last_error = "invalid_structured_output"
+            if result.get("stop_reason") == "max_tokens":
+                last_error = "output_token_limit"
+            elif not raw.strip():
+                last_error = "missing_text_content"
+            else:
+                last_error = "invalid_structured_output"
         except requests.exceptions.Timeout:
             last_error = f"timeout({timeout}s)"
         except requests.exceptions.ConnectionError:

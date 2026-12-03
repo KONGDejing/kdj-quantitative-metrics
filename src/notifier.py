@@ -9,6 +9,7 @@ from typing import Any
 import requests
 
 from .logger import alert_logger, app_logger
+from .account_context import OWNER, current_account_id
 
 PLACEHOLDER_PASSWORDS = {"", "请填写QQ邮箱SMTP授权码", "请填写163邮箱SMTP授权码", "你的邮箱授权码"}
 PLACEHOLDER_TOKENS = {"", "你的pushplus token", "你的PushplusToken"}
@@ -25,10 +26,11 @@ def get_pushplus_tokens(config: dict[str, Any]) -> list[str]:
     push_config = config.get("pushplus", {})
     tokens: list[str] = []
 
-    env_tokens = os.environ.get("KDJ_PUSHPLUS_TOKENS", "")
+    use_env = current_account_id() == OWNER and push_config.get("use_environment", True)
+    env_tokens = os.environ.get("KDJ_PUSHPLUS_TOKENS", "") if use_env else ""
     tokens.extend(_split_tokens(env_tokens))
 
-    env_token = os.environ.get("KDJ_PUSHPLUS_TOKEN", "")
+    env_token = os.environ.get("KDJ_PUSHPLUS_TOKEN", "") if use_env else ""
     if env_token:
         tokens.append(env_token.strip())
 
@@ -53,9 +55,12 @@ def get_pushplus_tokens(config: dict[str, Any]) -> list[str]:
 
 
 def send_email(config: dict[str, Any], subject: str, content: str) -> bool:
+    from .accounts import is_enabled
+    if not is_enabled(current_account_id()):
+        return False
     email_config = config.get("email", {})
     # 环境变量优先，避免授权码写死在配置文件里
-    password = os.environ.get("KDJ_EMAIL_PASSWORD") or str(email_config.get("password", ""))
+    password = (os.environ.get("KDJ_EMAIL_PASSWORD") if current_account_id() == OWNER else "") or str(email_config.get("password", ""))
     if password in PLACEHOLDER_PASSWORDS:
         app_logger.warning("email smtp password is not configured; skip email sending")
         return False
@@ -79,10 +84,17 @@ def send_email(config: dict[str, Any], subject: str, content: str) -> bool:
 
 def send_pushplus(config: dict[str, Any], title: str, content: str) -> bool:
     """通过 Pushplus 公众号推送微信消息，支持多个 token。"""
+    from .accounts import account_info, is_enabled
+    if not is_enabled(current_account_id()):
+        return False
     tokens = get_pushplus_tokens(config)
     if not tokens:
         app_logger.warning("pushplus token is not configured; skip wechat push")
         return False
+
+    account_label = f"账号：{account_info()['name']}"
+    if not content.startswith(account_label + "\n") and content != account_label:
+        content = account_label + "\n\n" + content
 
     all_sent = True
     for index, token in enumerate(tokens, start=1):

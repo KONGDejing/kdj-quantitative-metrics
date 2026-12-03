@@ -3,14 +3,16 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import datetime, timedelta
 from hashlib import sha256
-from threading import Lock
+from threading import Lock, RLock
 from typing import Any, Optional
 from uuid import uuid4
 
 from .config import load_config, save_config
+from .account_context import OWNER, current_account_id
 from .runtime_state import add_correction_audit, load_runtime_state, save_monitor_state
 from .trade_fees import estimate_trade_fee
 from .trade_ledger import apply_ledger_summary, replay_position
+from .reverse_t_engine import pending_buyback_layers
 from .live_quotes import market_session, quote_time, quote_view
 from .stop_loss import entry_stop_error, stop_latched, stop_price
 
@@ -24,6 +26,7 @@ class DuplicateTradeError(ValueError):
 class AppState:
     def __init__(self) -> None:
         self._lock = Lock()
+        self.account_id = current_account_id()
         self.config = load_config()
         self.symbols = list(self.config.get("symbols", []))
         configured_default = str((self.config.get("web") or {}).get("default_symbol") or "")
@@ -187,6 +190,12 @@ class AppState:
 
     def remove_symbol(self, code: str) -> None:
         with self._lock:
+            if current_account_id() != OWNER:
+                positions = (self.config.get("trade_plan") or {}).get("positions") or {}
+                pos = next((v for k, v in positions.items() if str(k) == code), {})
+                ledger = replay_position(pos)
+                if ledger["total_lots"] or ledger["pending_core_buyback_lots"]:
+                    raise ValueError("该股票仍有持仓或待回补，不能直接停止监控；请先核对交易状态")
             self.symbols = [item for item in self.symbols if item["code"] != code]
             self.config["symbols"] = self.symbols
             if self.current_symbol == code:
@@ -194,6 +203,9 @@ class AppState:
             self.latest.pop(code, None)
             self.series.pop(code, None)
             getattr(self, "quotes", {}).pop(code, None)
+            for key, rule in (self.config.get("price_alerts") or {}).items():
+                if str(key) == code:
+                    rule["enabled"] = False
             save_config(self.config)
 
     def switch_symbol(self, code: str) -> None:
@@ -247,6 +259,15 @@ class AppState:
             position_key = next((key for key in positions if str(key) == code), code)
             pos = positions.setdefault(position_key, {})
 
+            # A first trade must start from an explicit empty ledger. Otherwise
+            # the compatibility summary becomes the next replay's opening and
+            # incorrectly counts this first buy twice.
+            if not pos.get("opening") and not pos.get("trade_history") and not (
+                pos.get("base_lots_remaining", pos.get("base_lots", 0)) or pos.get("t_lots_held", 0)
+            ):
+                pos["opening"] = {"as_of": datetime.now().date().isoformat(),
+                                  "core_lots": 0, "t_lots": 0, "cost_per_share": 0}
+
             if stop_loss is not None:
                 if side != "buy":
                     raise ValueError("卖出成交不能修改买入止损价")
@@ -297,6 +318,17 @@ class AppState:
                 report["bucket"] = normalized_bucket
             if side == "buy":
                 report["stop_loss"] = float(stop_loss) if stop_loss is not None else stop_price(pos)
+                # Pin fills at an agreed buyback price to their sale(s). Persist the
+                # IDs so changing a watch later cannot re-pair historical fills.
+                rule = pos.get("reverse_t") or {}
+                if rule.get("enabled") and normalized_bucket != "tactical":
+                    before_buy = replay_position(pos, as_of=reported_at[:10], strict=True)
+                    matched_ids = [
+                        row["sell_trade_id"] for row in pending_buyback_layers(rule, before_buy)
+                        if abs(row["profit_buyback"] - float(price)) < 0.0001
+                    ]
+                    if matched_ids:
+                        report["buyback_sell_ids"] = matched_ids
             if side == "sell":
                 before_sale = replay_position(pos, as_of=reported_at[:10], strict=True)
                 bucket_lots = (
@@ -319,7 +351,7 @@ class AppState:
             candidate = deepcopy(pos)
             candidate_history = list(candidate.get("trade_history") or [])
             candidate_history.append(report)
-            candidate["trade_history"] = candidate_history[-500:]
+            candidate["trade_history"] = candidate_history
             ledger = replay_position(candidate, as_of=reported_at[:10], strict=True)
 
             pos["trade_history"] = candidate["trade_history"]
@@ -458,4 +490,32 @@ class AppState:
             self._persist_monitor_state()
 
 
-state = AppState()
+_states_lock = RLock()
+_states: dict[str, AppState] = {OWNER: AppState()}
+
+
+def account_state() -> AppState:
+    account_id = current_account_id()
+    with _states_lock:
+        if account_id not in _states:
+            _states[account_id] = AppState()
+        return _states[account_id]
+
+
+class AccountStateProxy:
+    """Resolve the same API/strategy code against the authenticated account.
+
+    ContextVars propagate through asyncio.to_thread and FastAPI's thread pool;
+    manually created worker threads must explicitly copy their context.
+    """
+    def __getattr__(self, name: str):
+        return getattr(account_state(), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(account_state(), name, value)
+
+    def __delattr__(self, name: str) -> None:
+        delattr(account_state(), name)
+
+
+state = AccountStateProxy()

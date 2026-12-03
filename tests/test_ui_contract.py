@@ -12,7 +12,8 @@ class UiContractTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.html = (BASE_DIR / "web" / "index.html").read_text(encoding="utf-8")
-        cls.javascript = (BASE_DIR / "web" / "app.js").read_text(encoding="utf-8")
+        cls.javascript = ((BASE_DIR / "web" / "app.js").read_text(encoding="utf-8")
+                          + (BASE_DIR / "web" / "accounts.js").read_text(encoding="utf-8"))
 
     def test_every_javascript_element_id_exists_in_html(self) -> None:
         html_ids = set(re.findall(r'\bid=["\']([^"\']+)', self.html))
@@ -20,16 +21,25 @@ class UiContractTests(unittest.TestCase):
         self.assertEqual(javascript_ids - html_ids, set())
 
     def test_every_button_has_a_listener_or_inline_handler(self) -> None:
-        button_tags = re.findall(r"<button\b[^>]*>", self.html)
+        button_tags = re.finditer(r"<button\b[^>]*>", self.html)
+        submit_forms = [
+            (form.start("body"), form.end("body"))
+            for form in re.finditer(r"<form\b(?P<attrs>[^>]*)>(?P<body>.*?)</form>", self.html, re.S)
+            if re.search(r"\bonsubmit=", form.group("attrs"))
+        ]
         direct_listeners = set(re.findall(
             r'getElementById\(["\']([^"\']+)["\']\)\.addEventListener', self.javascript
         ))
-        for tag in button_tags:
+        for button in button_tags:
+            tag = button.group(0)
             button_id = re.search(r'\bid=["\']([^"\']+)', tag)
             dynamic_class = "band-period-btn" in tag
             inline_handler = "onclick=" in tag
+            form_handler = re.search(r'\btype=["\']submit["\']', tag) and any(
+                start <= button.start() < end for start, end in submit_forms
+            )
             self.assertTrue(
-                inline_handler or dynamic_class or (button_id and button_id.group(1) in direct_listeners),
+                inline_handler or form_handler or dynamic_class or (button_id and button_id.group(1) in direct_listeners),
                 f"button has no handler: {tag}",
             )
 

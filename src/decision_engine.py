@@ -274,9 +274,9 @@ def _build_signal_plan(
             "max_lots": 0,
             "reason_codes": ["LONG_TERM_SCOPE"],
             "summary": (
-                "观察仓使用本标的独立反T参数，不套用中航的价差参数。"
+                "观察仓使用本账号、本标的独立反T参数。"
                 if reverse_enabled else
-                "长期仓不套用中航核心仓/T仓交易规则，保持持有。"
+                "本标的未启用反T，保持持有，继续遵守自身止损规则。"
             ),
         }
         plan["gates"].append(_gate(

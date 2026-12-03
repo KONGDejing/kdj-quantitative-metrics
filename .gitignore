@@ -1,6 +1,8 @@
 __pycache__/
 *.pyc
 .env
+.env.*
+!.env.example
 .venv/
 logs/*.log
 logs/*.log.*
@@ -10,4 +12,6 @@ config.yaml
 cache/
 best_params.json
 runtime/
+accounts/
 *.tar.gz
+*.tar.gz.sha256

@@ -2,6 +2,14 @@
 
 本文档说明如何开通 Pushplus，并把多个微信接入本项目的 KDJ 提醒。
 
+## 独立用户应使用账号绑定，不再追加到群发列表
+
+每个人登录自己的软件账号后，在页面顶部“微信绑定与个人设置”填写本人的Pushplus token并保存，点击“发送微信测试”验证。自选股、规则、持仓和每天的通知只归该账号。管理员通过账号管理创建/停用账号，不能用增加群发token来替代独立账号。
+
+原账号通过环境变量注入的通知凭据只对`owner`可见，其他账号绝不回退使用这些凭据。某个账号没有绑定或发送失败，不会改投管理员微信。已显式绑定的账号设置`pushplus.use_environment: false`，以自己的配置为准，不与旧环境群发列表合并。凭据不会在设置查询中回显。
+
+下方多token方式仅适合**同一人希望多个微信接收完全相同的私人内容**，不是多用户功能。已有群发接收者属于不同人时，按[部署说明](DEPLOYMENT.md)迁移，不继续共享个人账本消息。
+
 ## 一、Pushplus 开通流程
 
 1. 打开 Pushplus 官网：<https://www.pushplus.plus/>
@@ -28,7 +36,7 @@ export KDJ_PUSHPLUS_TOKEN=你的PushplusToken
 3. 复制自己的 token。
 4. 把 token 加到服务器 `.env`。
 
-推荐使用 `KDJ_PUSHPLUS_TOKENS`，多个 token 用英文逗号分隔：
+仅原账号确需同步相同消息时使用 `KDJ_PUSHPLUS_TOKENS`，多个 token 用英文逗号分隔：
 
 ```bash
 export KDJ_PUSHPLUS_TOKENS=token_微信A,token_微信B,token_微信C
@@ -60,5 +68,5 @@ journalctl --user -u kdj-alert.service -f
 - Pushplus 的免费额度、频率限制以官网当前规则为准。
 - `nohup: ignoring input` 只是 nohup 提示，不是错误；真正错误要看后面的 Traceback 或 `logs/server.log`。
 - 发送函数会合并并去重单 token 和多 token；任意一个接收者失败时，整体发送结果记为失败，其余接收者仍会继续尝试。
-- 每日发送去重目前只保存在进程内存，收盘后重启服务可能再次发送当天总结或次日指引。
+- 每日发送结果、提醒冷却和止损状态按账号持久化；一个账号已发送不会抑制其他账号，失败账号重试不会重发其他账号已成功的日报。平台返回成功仍不代表本人已读。
 - Pushplus 使用外部服务，交易和持仓内容会离开本机；不要在消息正文中加入不必要的账户、身份证或资金账户信息。

@@ -11,6 +11,9 @@ def kdj_alerts_enabled(config: dict[str, Any], symbol: str) -> bool:
     unsuitable KDJ backtest turning into a trading prompt.
     """
     policy = config.get("kdj_alerts") or {}
+    personal = (config.get("symbol_rules") or {}).get(str(symbol)) or {}
+    if "kdj_enabled" in personal:
+        return bool(personal["kdj_enabled"])
     if not bool(policy.get("enabled", True)):
         return False
     excluded = {str(code) for code in (policy.get("excluded_symbols") or [])}

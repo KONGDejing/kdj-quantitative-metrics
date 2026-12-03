@@ -10,6 +10,7 @@ from typing import Any, Iterable, Optional
 
 from .backtest import FEE_RATE, SLIPPAGE
 from .config import BASE_DIR
+from .account_context import scoped_path
 
 
 RUNTIME_DIR = BASE_DIR / "runtime"
@@ -68,6 +69,7 @@ def classify_regime(bars: list[dict[str, Any]], signal_index: Optional[int] = No
 
 
 def _load_unlocked(path: Path) -> dict[str, Any]:
+    path = scoped_path(path) if path == SHADOW_PATH else path
     if not path.exists():
         return {"version": TRACKER_VERSION, "records": []}
     try:
@@ -80,6 +82,7 @@ def _load_unlocked(path: Path) -> dict[str, Any]:
 
 
 def _save_unlocked(store: dict[str, Any], path: Path) -> None:
+    path = scoped_path(path) if path == SHADOW_PATH else path
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(json.dumps(store, ensure_ascii=False, indent=2), encoding="utf-8")

@@ -6,6 +6,7 @@ from threading import Lock
 from typing import Any, Iterable, Optional
 
 from .config import BASE_DIR
+from .account_context import scoped_path
 from .trade_ledger import LOT_SIZE, replay_position
 
 
@@ -20,6 +21,7 @@ def _empty_store() -> dict[str, Any]:
 
 
 def _load_unlocked(path: Path = PERFORMANCE_PATH) -> dict[str, Any]:
+    path = scoped_path(path) if path == PERFORMANCE_PATH else path
     if not path.exists():
         return _empty_store()
     try:
@@ -32,6 +34,7 @@ def _load_unlocked(path: Path = PERFORMANCE_PATH) -> dict[str, Any]:
 
 
 def _save_unlocked(data: dict[str, Any], path: Path = PERFORMANCE_PATH) -> None:
+    path = scoped_path(path) if path == PERFORMANCE_PATH else path
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")

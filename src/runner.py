@@ -9,7 +9,9 @@ from typing import Optional
 import pandas as pd
 
 from .candidate_digest import build_candidate_digest, format_candidate_digest
-from .data_provider import daily_close_confirmed, fetch_realtime_quotes, safe_fetch_kline
+from .data_provider import daily_close_confirmed
+from .shared_market import fetch_realtime_quotes, safe_fetch_kline
+from .account_context import OWNER, account_scope, current_account_id
 from .decision_engine import build_decision_plan, format_decision_plan
 from .kdj import calculate_kdj
 from .kdj_policy import kdj_alerts_enabled
@@ -23,6 +25,7 @@ from .observation_discipline import (
     observation_discipline,
 )
 from .pending_orders import active_pending_orders
+from .reverse_t_engine import buyback_restore_lots, format_buyback_layer, pending_buyback_layers
 from .performance_store import backfill_snapshots, get_performance
 from .runtime_state import claim_observation_entry, load_runtime_state, mark_task_channel, task_channel_complete, task_complete
 from .shadow_tracker import record_and_evaluate
@@ -227,6 +230,11 @@ def _refresh_session_close(now: Optional[datetime] = None) -> bool:
 
 def _best_thresholds(symbol_code: str, kdj_config: dict) -> dict:
     """读取单只股票的最优 KDJ 阈值；没有寻优结果时回退全局阈值。"""
+    personal = (state.config.get("symbol_rules") or {}).get(str(symbol_code)) or {}
+    if personal.get("threshold_mode") == "manual":
+        return {"buy": float(personal.get("kdj_lower", kdj_config.get("lower", 20))),
+                "sell": float(personal.get("kdj_upper", kdj_config.get("upper", 80))),
+                "auto": False}
     try:
         from .optimizer import get_best
         best = get_best(symbol_code)
@@ -554,7 +562,7 @@ def _maybe_send_new_entry_risk_alert(config: dict, risk: dict) -> None:
         return
     day = risk["date"]
     lines = [f"新增买入暂停｜{day}", "；".join(risk.get("reasons") or []),
-             "今日暂停观察仓新买与中航扩仓；明日重新核验。原反T盈利回补与卖出纪律保持。"]
+             "今日暂停观察仓新买与核心仓扩仓；明日重新核验。原反T盈利回补与卖出纪律保持。"]
     positions = ((config.get("trade_plan") or {}).get("positions") or {})
     for code, position in positions.items():
         pending = int(replay_position(position, as_of=day).get("pending_core_buyback_lots", 0) or 0)
@@ -900,6 +908,77 @@ def _symbols_for_next_day_plan(config: dict, day: str) -> list[dict[str, str]]:
     return result
 
 
+def _send_buyback_watch_alerts(config: dict, quotes: dict, now: datetime) -> None:
+    from .live_quotes import market_session, quote_view
+    from .notifier import send_email, send_pushplus
+
+    day = now.date().isoformat()
+    if market_session(now, config)["phase"] != "trading":
+        return
+    names = {str(s["code"]): s.get("name") for s in config.get("symbols") or []}
+    for code, position in ((config.get("trade_plan") or {}).get("positions") or {}).items():
+        rule = position.get("reverse_t") or {}
+        if not rule.get("enabled"):
+            continue
+        quote = quote_view(quotes.get(str(code)), now, config)
+        if quote["status"] != "fresh":
+            continue
+        ledger = replay_position(position, as_of=day, strict=True)
+        held = int(ledger["total_lots"])
+        if not held and rule.get("flat_exit_is_not_pending_buyback"):
+            continue
+        price = float(quote["price"])
+        layers = pending_buyback_layers(rule, ledger)
+        if not layers:
+            continue
+        targets = [(row["sell_trade_id"], row["profit_buyback"], format_buyback_layer(row))
+                   for row in layers]
+        for order in active_pending_orders(position, day):
+            if order.get("side") != "buy" or order.get("bucket") == "tactical":
+                continue
+            limit = order.get("limit_price")
+            if not limit or any(row["profit_buyback"] == limit for row in layers):
+                continue
+            lots = int(order.get("lots") or 0)
+            if order.get("linked_sell_trade_id") or 0 < lots <= ledger["pending_core_buyback_lots"]:
+                order_key = order.get("id") or f"{order.get('placed_at', day)}-{limit}-{lots}"
+                targets.append((f"order-{order_key}", limit, f"已挂回补买单 {limit:.2f} 元，请核对成交。"))
+        name = names.get(str(code)) or str(code)
+        runtime = load_runtime_state()
+        tasks = runtime["tasks"]
+        goal = buyback_restore_lots(ledger)
+        position_note = f"当前持仓 {held} 手，回补后恢复 {goal} 手，待回补 {goal - held} 手。"
+        stop = stop_price(position)
+        if stop and not position.get("stop_loss_exempt") and (
+            price <= stop or stop_latched(position, runtime.get("stop_loss_breaches", {}).get(str(code)))
+        ):
+            position_note += "本轮已触发止损，暂停回补。"
+        for channel in (config.get("alert") or {}).get("channels") or []:
+            sender = {"email": send_email, "pushplus": send_pushplus}.get(channel)
+            if sender is None:
+                continue
+            lines, keys = [], []
+            for source_id, target, description in targets:
+                key = f"buyback_watch:{code}:{source_id}:{target:.2f}"
+                receipt = tasks.get(f"{day}:{key}", {}).get("channels", {}).get(channel, {})
+                if receipt.get("ok"):
+                    continue
+                if price <= target:
+                    lines.append(description)
+                elif receipt:
+                    lines.append(description + "（此前已到价，当前已回升）")
+                else:
+                    continue
+                keys.append(key)
+            if keys:
+                title = f"{name}回补到价"
+                content = [f"{name}（{code}）现价 {price:.2f} 元，报价时间 {quote['quote_time']}。",
+                           *lines, position_note, "已有买单请先核对成交。"]
+                ok = bool(sender(config, title, "\n".join(content)))
+                for key in keys:
+                    mark_task_channel(key, day, channel, ok)
+
+
 def _maybe_send_reverse_t_alert(
     symbol: dict,
     config: dict,
@@ -918,6 +997,11 @@ def _maybe_send_reverse_t_alert(
     reverse_t = plan.get("reverse_t") or {}
     decision = reverse_t.get("decision") or {}
     action = str(decision.get("action") or "hold")
+    # The live quote loop delivers the configured prices independently per sale.
+    if action in {"buyback_core", "manage_existing_buyback"} and (
+        ((plan.get("facts") or {}).get("ledger") or {}).get("pending_core_buyback_batches")
+    ):
+        return
     signal_key = f"{symbol['code']}:reverse_t"
     executable = decision.get("status") == "executable" and action in {
         "sell_core_for_reverse_t", "buyback_core", "protective_buyback",
@@ -1078,12 +1162,12 @@ def _build_daily_portfolio_pnl(config: dict, day: str) -> Optional[dict]:
             return None
         prior_lots = float(prior_calendar_ledger.get("total_lots", 0) or 0)
         current_lots = float(current_ledger.get("total_lots", 0) or 0)
-        traded_today = any(
-            str(trade.get("reported_at") or "")[:10] == day
+        trades_today = [
+            trade for trade in (position.get("trade_history") or [])
+            if str(trade.get("reported_at") or "")[:10] == day
             and str(trade.get("side") or "").lower() in {"buy", "sell"}
-            for trade in (position.get("trade_history") or [])
-        )
-        if prior_lots <= 0 and current_lots <= 0 and not traded_today:
+        ]
+        if prior_lots <= 0 and current_lots <= 0 and not trades_today:
             # Keep historical completed-trade profit in the whole-ledger
             # total even though this flat stock has no row today.
             excluded_flat_realized_pnl += float(current_ledger.get("realized_pnl", 0) or 0)
@@ -1114,6 +1198,17 @@ def _build_daily_portfolio_pnl(config: dict, day: str) -> Optional[dict]:
 
         previous_day = ordered_days[-2] if len(ordered_days) >= 2 else previous_calendar_day
         current_close = float(bars_by_day[day]["close"])
+        low = float(bars_by_day[day].get("low") or 0)
+        high = float(bars_by_day[day].get("high") or 0)
+        price_warnings = []
+        if 0 < low <= current_close <= high:
+            for trade in trades_today:
+                price = float(trade["price"])
+                if not low - 1e-8 <= price <= high + 1e-8:
+                    side = "买入" if trade["side"].lower() == "buy" else "卖出"
+                    price_warnings.append(
+                        f"账本{side}价 {price:.2f} 元超出当日行情区间 {low:.2f}～{high:.2f} 元，请核对交割单。"
+                    )
         previous_close = float(bars_by_day[previous_day]["close"]) if len(ordered_days) >= 2 else 0.0
         try:
             previous_ledger = replay_position(position, as_of=previous_day, strict=True)
@@ -1131,12 +1226,20 @@ def _build_daily_portfolio_pnl(config: dict, day: str) -> Optional[dict]:
         )
         rows.append({
             "symbol": code,
+            "price_warnings": price_warnings,
+            "daily_fees": round(current_ledger["fees_total"] - previous_ledger["fees_total"], 2),
             "name": names.get(code) or str(_position_for_code(price_alerts, code).get("name") or code),
             "date": day,
             "previous_date": previous_day,
             "previous_close": round(previous_close, 4),
             "close": round(current_close, 4),
             "lots": int(current_lots),
+            "buyback_watch": sorted(
+                pending_buyback_layers(position.get("reverse_t") or {}, current_ledger),
+                key=lambda layer: layer["profit_buyback"], reverse=True,
+            ) if (position.get("reverse_t") or {}).get("enabled") else [],
+            "buyback_goal": buyback_restore_lots(current_ledger)
+            if (position.get("reverse_t") or {}).get("enabled") else None,
             "exited_today": current_lots <= 0 and prior_lots > 0,
             "today_realized_pnl": round(
                 float(current_ledger.get("realized_pnl", 0) or 0)
@@ -1154,6 +1257,7 @@ def _build_daily_portfolio_pnl(config: dict, day: str) -> Optional[dict]:
     return {
         "date": day,
         "rows": rows,
+        "provisional": any(row["price_warnings"] for row in rows),
         "daily_pnl": round(sum(float(row["daily_pnl"]) for row in rows), 2),
         "cumulative_pnl": round(sum(float(row["cumulative_pnl"]) for row in rows), 2),
         "ledger_cumulative_pnl": round(
@@ -1187,13 +1291,29 @@ def _format_daily_portfolio_pnl(report: dict) -> str:
                 f"摊薄保本成本{cost_text}；收盘{row['close']:.2f}元；持仓{row['lots']}手。"
             )
         lines.append(line)
+        lines.extend(row.get("price_warnings", []))
+    qualifier = "（暂估，成交价待核对）" if report.get("provisional") else ""
+    fees = sum(row.get("daily_fees", 0) for row in report["rows"])
+    if fees:
+        lines.extend(["", f"扣费前今日盈亏{qualifier}：{money(report['daily_pnl'] + fees)}",
+                      f"今日账本手续费（可含估算）：{fees:.2f}元"])
     lines.extend([
         "",
-        f"今日合计：{money(report['daily_pnl'])}",
+        f"今日合计{qualifier}：{money(report['daily_pnl'])}",
         f"所列股票账本累计合计：{money(report['cumulative_pnl'])}",
         f"账本累计合计：{money(report['ledger_cumulative_pnl'])}",
         "说明：账本累计合计还包含未逐只列出的历史清仓股票已实现盈亏；未成交挂单不计入。",
     ])
+    for row in report["rows"]:
+        goal = row.get("buyback_goal")
+        if goal is None:
+            continue
+        lines.extend(["", f"{row['name']}待回补清单",
+                      f"持仓 {row['lots']} 手，回补后恢复 {goal} 手，待回补 {goal - row['lots']} 手。"])
+        layers = row["buyback_watch"]
+        lines.extend(format_buyback_layer(layer) for layer in layers)
+        if not layers:
+            lines.append("本轮清单已全部回补。")
     return "\n".join(lines)
 
 
@@ -1208,6 +1328,8 @@ def _send_daily_portfolio_pnl() -> None:
     if report is None:
         return
     subject = f"每日收盘持仓盈亏 {day}｜今日{report['daily_pnl']:+.2f}元"
+    if report.get("provisional"):
+        subject = f"每日收盘持仓盈亏 {day}｜成交价待核对"
     if _deliver_persisted(
         "daily_portfolio_pnl", day, subject, _format_daily_portfolio_pnl(report), config
     ):
@@ -1223,6 +1345,8 @@ def _send_candidate_price_digest(*, now: Optional[datetime] = None) -> None:
     day = current.strftime("%Y-%m-%d")
     task_name = "candidate_price_digest"
     if (
+        not (config.get("candidate_digest") or {}).get("enabled", True)
+        or
         not is_session_date(current, config)
         or current.time() < dt_time(15, 15)
         or not daily_close_confirmed(current)
@@ -1239,6 +1363,8 @@ def _send_candidate_price_digest(*, now: Optional[datetime] = None) -> None:
     }
     report = build_candidate_digest(
         day,
+        **({"candidates": [dict(s, note="本账号自选股票") for s in state.symbols]}
+           if current_account_id() != OWNER else {}),
         held_codes=held_codes,
         market_risk=refresh_market_risk(config, now=current),
         analyzer=lambda analysis_day, inputs: generate_candidate_price_advice(
@@ -1258,7 +1384,7 @@ def _send_close_summary() -> None:
     """收盘前发送当日各股票 1d_est 盘中折算 KDJ 总结。"""
     global _close_summary_sent_date
     today_str = datetime.now().strftime("%Y-%m-%d")
-    if _close_summary_sent_date == today_str:
+    if current_account_id() == OWNER and _close_summary_sent_date == today_str:
         return
 
     config = state.config
@@ -1312,11 +1438,13 @@ def _send_close_summary() -> None:
 
     channels = config.get("alert", {}).get("channels", [])
     if task_complete("close_summary", today_str, list(channels)):
-        _close_summary_sent_date = today_str
+        if current_account_id() == OWNER:
+            _close_summary_sent_date = today_str
         return
     completed = _deliver_persisted("close_summary", today_str, subject, content, config)
     if completed:
-        _close_summary_sent_date = today_str
+        if current_account_id() == OWNER:
+            _close_summary_sent_date = today_str
         app_logger.info("close summary sent for %s (%d symbols)", today_str, len(state.symbols))
     else:
         app_logger.warning("close summary remains pending for %s", today_str)
@@ -1326,7 +1454,7 @@ def _send_next_day_plan() -> None:
     """收盘后发送次日 T+1 操作指引。"""
     global _next_day_plan_sent_date
     today_str = datetime.now().strftime("%Y-%m-%d")
-    if _next_day_plan_sent_date == today_str:
+    if current_account_id() == OWNER and _next_day_plan_sent_date == today_str:
         return
 
     config = state.config
@@ -1390,13 +1518,15 @@ def _send_next_day_plan() -> None:
 
     channels = config.get("alert", {}).get("channels", [])
     if task_complete("next_day_plan", today_str, list(channels)):
-        _next_day_plan_sent_date = today_str
+        if current_account_id() == OWNER:
+            _next_day_plan_sent_date = today_str
     else:
         completed = _deliver_persisted("next_day_plan", today_str, subject, content, config)
         if not completed:
             app_logger.warning("deterministic next day plan remains pending for %s", today_str)
             return
-        _next_day_plan_sent_date = today_str
+        if current_account_id() == OWNER:
+            _next_day_plan_sent_date = today_str
         app_logger.info("deterministic next day plan sent for %s (%d plans)", today_str, len(review_jobs))
 
     if not use_llm or not LLM_AVAILABLE or not review_jobs:
@@ -1520,6 +1650,8 @@ def _generate_llm_advice(symbol: dict, config: dict, today_str: str,
 
 def _llm_health_check() -> None:
     """每日检查Codex主通道，并在需要时验证Axera备用通道。"""
+    if current_account_id() != OWNER:
+        return  # Infrastructure diagnostics are for the administrator only.
     if not LLM_AVAILABLE:
         app_logger.warning("LLM health check skipped: LLM not available")
         mark_task_channel("llm_health", datetime.now().strftime("%Y-%m-%d"), "check", True, detail="not available")
@@ -1564,6 +1696,9 @@ Codex错误：{result.get('primary_error') or '未知'}
 
 def _load_strategy_context(code: str) -> str:
     """Load strategy context from memory files."""
+    if current_account_id() != OWNER:
+        return (str(state.config.get("strategy_notes") or "只依据本账号配置、真实持仓和确定性计划复核。")
+                + "\n不得引用其他账号的仓位、资金、交易历史或个人规则。")
     import os
     memory_dir = "/data/kongdejing/.claude/projects/-data-kongdejing-workspace-kdj-quantitative-metrics/memory"
 
@@ -1593,20 +1728,25 @@ def _load_strategy_context(code: str) -> str:
     )
 
 
-async def monitor_loop() -> None:
+async def _account_monitor_loop() -> None:
     interval = int(state.config.get("poll_interval_seconds", 60))
     was_trading = None
     # 收盘后/周末重启时内存状态为空，先补一轮数据，保证页面立即可用
-    if not is_trading_time() and not state.latest:
+    if state.symbols and not is_trading_time() and not state.latest:
         app_logger.info("initial monitor tick on startup (market closed, filling state)")
         await asyncio.to_thread(run_once, skip_alerts=True)
     while True:
+        if current_account_id() != OWNER and not state.symbols:
+            await asyncio.sleep(5)
+            continue
         trading = is_trading_time()
         if trading != was_trading:
             app_logger.info("monitor %s", "resumed (trading hours)" if trading else "paused (market closed)")
             was_trading = trading
         if not trading:
             now = datetime.now()
+            if any(not state.latest.get(str(s["code"])) for s in list(state.symbols)):
+                await asyncio.to_thread(run_once, skip_alerts=True)
             if _session_close_boundary(now) is not None:
                 try:
                     await asyncio.to_thread(_refresh_session_close, now)
@@ -1643,3 +1783,39 @@ async def monitor_loop() -> None:
             await asyncio.to_thread(_send_candidate_price_digest, now=now)
 
         await asyncio.sleep(interval)
+
+
+async def monitor_loop() -> None:
+    """Supervise independent account jobs; one failing account cannot stop all."""
+    from .accounts import list_accounts
+    jobs: dict[str, asyncio.Task] = {}
+
+    async def worker(account_id: str):
+        with account_scope(account_id):
+            while True:
+                try:
+                    await _account_monitor_loop()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    app_logger.exception("account monitor failed; retrying account=%s", account_id)
+                    await asyncio.sleep(10)
+
+    try:
+        while True:
+            try:
+                enabled = {a["id"] for a in list_accounts(enabled_only=True)}
+            except Exception:
+                app_logger.exception("account registry unavailable; supervisor will retry")
+                await asyncio.sleep(10)
+                continue
+            for account_id in enabled:
+                if account_id not in jobs or jobs[account_id].done():
+                    jobs[account_id] = asyncio.create_task(worker(account_id))
+            for account_id in set(jobs) - enabled:
+                jobs.pop(account_id).cancel()
+            await asyncio.sleep(5)
+    finally:
+        for task in jobs.values():
+            task.cancel()
+        await asyncio.gather(*jobs.values(), return_exceptions=True)

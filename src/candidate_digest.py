@@ -249,11 +249,15 @@ def build_candidate_digest(
     held_codes: Optional[set[str]] = None,
     market_risk: Optional[dict] = None,
     analyzer: Optional[Callable[[str, list[dict[str, Any]]], Optional[dict[str, Any]]]] = None,
+    candidates: Optional[list[dict[str, Any]]] = None,
 ) -> Optional[dict[str, object]]:
     try:
-        candidates = load_candidate_prices(memo_path)
+        candidates = load_candidate_prices(memo_path) if candidates is None else candidates
     except (OSError, ValueError) as exc:
         app_logger.warning("candidate digest memo unavailable: %s", exc)
+        return None
+
+    if not candidates:
         return None
 
     model_inputs: list[dict[str, Any]] = []

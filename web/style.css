@@ -603,3 +603,13 @@ button.band-period-btn.active {
   .card { padding: 16px; }
   .topbar h1 { font-size: 19px; }
 }
+/* Account identity is resolved before displaying any portfolio. */
+.auth-pending main > section:not(#account-panel),
+.auth-locked main > section:not(#account-panel) { display: none; }
+[hidden] { display: none !important; }
+#account-panel details { margin-top: 12px; }
+#account-panel .form-row { margin-top: 10px; flex-wrap: wrap; }
+#account-panel input[type="number"] { width: 110px; }
+#account-panel input[type="checkbox"] { width: auto; }
+#account-panel textarea { display: block; width: 100%; box-sizing: border-box; margin-top: 8px; }
+#new-account-key { white-space: pre-wrap; overflow-wrap: anywhere; }

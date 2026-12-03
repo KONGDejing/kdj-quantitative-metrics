@@ -24,7 +24,7 @@ async function requestJson(url, options) {
   const response = await fetch(url, {
     headers: {
       "Content-Type": "application/json",
-      ...(method !== "GET" && writeToken ? { "X-API-Key": writeToken } : {}),
+      ...(writeToken ? { "X-API-Key": writeToken } : {}),
     },
     ...options,
   });
@@ -33,6 +33,7 @@ async function requestJson(url, options) {
     if (response.status === 401) {
       localStorage.removeItem("kdjWriteToken");
       setWriteAccess(false, "写入令牌缺失或已失效，请重新填写并校验。服务器可运行 ./scripts/show-write-token.sh 获取。");
+      if (typeof showAccountLogin === "function") showAccountLogin("登录已失效，请重新登录自己的账号。");
     }
     const detail = data.detail;
     const message = typeof detail === "string" ? detail : detail?.message || `请求失败: ${response.status}`;
@@ -68,6 +69,16 @@ async function saveWriteToken() {
 async function initializeWriteAccess() {
   try {
     const auth = await requestJson("/api/auth/status");
+    if (typeof renderAccountAuth === "function") renderAccountAuth(auth);
+    if (auth.login_required) {
+      setWriteAccess(false, "请先登录自己的账号");
+      return;
+    }
+    if (auth.authenticated) {
+      document.getElementById("write-auth-row")?.setAttribute("hidden", "hidden");
+      setWriteAccess(true, "已登录");
+      return;
+    }
     if (!auth.write_token_required) {
       document.getElementById("write-auth-row")?.setAttribute("hidden", "hidden");
       setWriteAccess(true, "");
@@ -809,7 +820,9 @@ async function loadAlertHistory() {
 async function refresh() {
   try {
     const data = await requestJson("/api/status");
+    if (typeof updateAccountSymbols === "function") updateAccountSymbols(data.symbols);
     renderSymbols(data);
+    updateBandSymbol(data.current_symbol, (data.symbols || []).find(s => s.code === data.current_symbol)?.name);
     renderLatest(data);
     renderCharts(data);
     renderAlerts(data);
@@ -1057,9 +1070,22 @@ document.getElementById("bt-symbol").addEventListener("change", refreshBestInfo)
 
 // ---------- 波段买卖分析 ----------
 
-const BAND_SYMBOL = "002179";
+let BAND_SYMBOL = "";
 const BAND_PERIODS = {};
 let bandCurrentStart = "";
+
+function updateBandSymbol(code, name) {
+  if (BAND_SYMBOL === (code || "")) return;
+  BAND_SYMBOL = code || "";
+  bandCurrentStart = "";
+  for (const key of Object.keys(BAND_PERIODS)) delete BAND_PERIODS[key];
+  document.getElementById("band-symbol-label").textContent = code ? `${name || code} ${code}` : "请选择本账号股票";
+  document.getElementById("band-result").style.display = "none";
+  document.getElementById("band-best-info").textContent = "";
+  document.getElementById("band-buy").value = "";
+  document.getElementById("band-sell").value = "";
+  initializeBandPeriods();
+}
 
 function bandPeriodLabel(start) {
   return BAND_PERIODS[start] || start;
@@ -1068,8 +1094,11 @@ function bandPeriodLabel(start) {
 async function initializeBandPeriods() {
   const container = document.getElementById("band-periods");
   const status = document.getElementById("band-status");
+  const requestedSymbol = BAND_SYMBOL;
+  if (!requestedSymbol) { status.textContent = "请先添加并选择股票"; return; }
   try {
     const data = await requestJson(`/api/band-analysis/periods?symbol=${BAND_SYMBOL}`);
+    if (requestedSymbol !== BAND_SYMBOL) return;
     const periods = data.periods || [];
     if (!periods.length) throw new Error("没有足够的历史数据");
     periods.forEach((period) => { BAND_PERIODS[period.start_date] = period.label; });
@@ -1086,6 +1115,7 @@ async function initializeBandPeriods() {
     });
     status.textContent = `实际历史 ${data.earliest_date} 至 ${data.latest_date}；当前默认「${periods[0].label}」`;
   } catch (err) {
+    if (requestedSymbol !== BAND_SYMBOL) return;
     container.innerHTML = '<span style="line-height:36px;color:var(--text-muted)">时间段:</span><span class="hint">无可用周期</span>';
     status.textContent = `读取历史范围失败：${err.message}`;
   }
@@ -1100,9 +1130,11 @@ async function fetchBandOptimal() {
   }
   status.textContent = `正在搜索「${bandPeriodLabel(bandCurrentStart)}」最优买卖价位...`;
   info.textContent = "";
+  const requestedSymbol = BAND_SYMBOL;
   try {
     const params = new URLSearchParams({ symbol: BAND_SYMBOL, start_date: bandCurrentStart, top_n: 3 });
     const data = await requestJson(`/api/band-analysis/optimal?${params}`);
+    if (requestedSymbol !== BAND_SYMBOL) return;
     status.textContent =
       `搜索完成（${data.search_time_s}秒），共 ${data.trading_days} 个交易日，价格区间 ${data.price_range}`;
     if (data.optimal.length > 0) {
@@ -1144,12 +1176,14 @@ async function runBandAnalysis() {
   resultBox.style.display = "none";
   document.getElementById("band-run").disabled = true;
   document.getElementById("band-optimal-btn").disabled = true;
+  const requestedSymbol = BAND_SYMBOL;
 
   try {
     const params = new URLSearchParams({
       symbol: BAND_SYMBOL, B: B, S: S, start_date: bandCurrentStart,
     });
     const data = await requestJson(`/api/band-analysis/detail?${params}`);
+    if (requestedSymbol !== BAND_SYMBOL) return;
     renderBandSummary(data);
     renderBandTrades(data);
     status.textContent = "";
@@ -1237,7 +1271,14 @@ function renderBandTrades(data) {
 document.getElementById("band-run").addEventListener("click", runBandAnalysis);
 document.getElementById("band-optimal-btn").addEventListener("click", fetchBandOptimal);
 
-initializeBandPeriods();
-initializeWriteAccess();
-refresh();
-setInterval(refresh, 10000);
+async function startDashboard() {
+  await initializeWriteAccess();
+  if (document.body.classList.contains("auth-locked")) return;
+  initializeBandPeriods();
+  if (typeof loadAccountSettings === "function") await loadAccountSettings();
+  refresh();
+  setInterval(() => {
+    if (!document.body.classList.contains("auth-locked")) refresh();
+  }, 10000);
+}
+startDashboard();

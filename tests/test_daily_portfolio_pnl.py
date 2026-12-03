@@ -115,6 +115,18 @@ class DailyPortfolioPnlTests(unittest.TestCase):
 
         self.assertIsNone(report)
 
+    def test_fill_outside_range_marks_report_provisional_without_repricing(self) -> None:
+        fake = self.fake_state()
+        bar = fake.series["600002"]["1d"][-1]
+        with patch.object(runner, "state", fake):
+            bar.update(low=20.1, high=21.5)
+            report = runner._build_daily_portfolio_pnl(fake.config, "2026-09-11")
+            self.assertTrue(report["provisional"])
+            self.assertEqual(report["daily_pnl"], 190.0)
+            self.assertIn("账本买入价 20.00 元超出当日行情区间", runner._format_daily_portfolio_pnl(report))
+            bar["low"] = 20.0
+            self.assertFalse(runner._build_daily_portfolio_pnl(fake.config, "2026-09-11")["provisional"])
+
     def test_sold_stock_missing_from_watchlist_gets_fresh_formal_daily_data(self) -> None:
         fake = self.fake_state()
         fake.symbols = []

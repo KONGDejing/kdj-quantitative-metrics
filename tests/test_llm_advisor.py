@@ -31,6 +31,33 @@ def advice_args() -> dict:
 
 
 class LlmAdvisorTests(unittest.TestCase):
+    def test_axera_reads_answer_across_text_blocks_after_thinking(self) -> None:
+        raw = json.dumps(VALID_REVIEW)
+        blocks = [
+            {"type": "thinking", "thinking": "internal"},
+            {"type": "text", "text": raw[:20]},
+            {"type": "text", "text": raw[20:]},
+        ]
+        with patch.object(llm_advisor, "_get_api_config", return_value=("test", "https://example.invalid", "model")), patch.object(
+            llm_advisor.requests, "post"
+        ) as post:
+            post.return_value.json.return_value = {"content": blocks, "stop_reason": "end_turn"}
+            result = llm_advisor._run_axera("health", health=True)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["review"], VALID_REVIEW)
+
+    def test_axera_thinking_only_token_limit_fails_validation(self) -> None:
+        with patch.object(llm_advisor, "_get_api_config", return_value=("test", "https://example.invalid", "model")), patch.object(
+            llm_advisor.requests, "post"
+        ) as post:
+            post.return_value.json.return_value = {
+                "content": [{"type": "thinking", "thinking": json.dumps(VALID_REVIEW)}],
+                "stop_reason": "max_tokens",
+            }
+            result = llm_advisor._run_axera("health", health=True)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "output_token_limit")
+
     def test_candidate_prompt_has_no_previous_price_anchor(self) -> None:
         inputs = [{
             "name": "甲", "code": "600001", "held": False, "close": 10.5,

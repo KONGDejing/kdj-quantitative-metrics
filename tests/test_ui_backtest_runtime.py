@@ -25,7 +25,7 @@ const context = {document: {getElementById: node, querySelectorAll: () => []}, U
  localStorage: {getItem() {return null;}}, alert: msg => {throw new Error(msg);},
  fetch: async (url, options) => {fetches.push({url, options}); return {ok: true, status: 200, json: async () => reply};}};
 vm.createContext(context);
-vm.runInContext(fs.readFileSync('web/app.js', 'utf8').split('\ninitializeBandPeriods();')[0], context);
+vm.runInContext(fs.readFileSync('web/app.js', 'utf8').split('\nstartDashboard();')[0], context);
 (async () => {
  node('bt-symbol').value='600498'; node('bt-timeframe').value='1d';
  node('bt-buy').value='10'; node('bt-sell').value='80';

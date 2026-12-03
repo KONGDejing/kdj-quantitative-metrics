@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .config import BASE_DIR
+from .account_context import scoped_path
 from .performance_store import get_performance
 from .shadow_tracker import get_shadow_decisions
 from .trade_ledger import LOT_SIZE, replay_position
@@ -16,7 +17,7 @@ RUNTIME_DIR = BASE_DIR / "runtime"
 
 
 def report_path(symbol: str) -> Path:
-    return RUNTIME_DIR / f"stage_capital_{symbol}.json"
+    return scoped_path(RUNTIME_DIR / f"stage_capital_{symbol}.json")
 
 
 def _non_overlapping(events: list[dict[str, Any]]) -> list[dict[str, Any]]:

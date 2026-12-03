@@ -4,15 +4,91 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>KDJ盯盘提醒</title>
-    <link rel="stylesheet" href="/static/style.css?v=20261119a" />
+    <link rel="stylesheet" href="/static/style.css?v=20261203login" />
   </head>
-  <body>
+  <body class="auth-pending">
     <main>
       <header class="topbar">
         <h1>KDJ<span class="accent">盯盘</span>提醒</h1>
         <span class="sub">实时报价与KDJ独立更新 · 显示行情实际时间</span>
         <span class="live-dot" id="live-status">等待行情</span>
       </header>
+
+      <section class="card" id="account-panel">
+        <h2>我的账号 <span id="account-label" class="hint">检查登录状态…</span></h2>
+        <form class="form-row" id="account-login" hidden onsubmit="event.preventDefault(); loginAccount();">
+          <input id="login-account" name="username" autocomplete="username" placeholder="账号名称或ID" required maxlength="60" />
+          <input id="login-key" name="password" type="password" autocomplete="current-password" placeholder="登录密钥" required />
+          <button type="submit">登录</button>
+          <p class="hint">支持使用完整显示名称或原账号ID登录。忘记密钥：管理员在服务器工程目录运行 <code>./scripts/show-write-token.sh</code> 取回；其他账号请联系管理员重置。不要将密钥发到聊天或群里。</p>
+        </form>
+        <p id="account-status" class="hint"></p>
+        <div id="account-controls" hidden>
+          <button class="secondary" onclick="logoutAccount()">退出 / 切换账号</button>
+          <details>
+            <summary>微信绑定与个人设置</summary>
+            <p class="hint">只修改当前账号。凭据不回显；留空保留原绑定。成交和待回补信息不会复制给其他账号。</p>
+            <div class="form-row">
+              <input id="account-pushplus" type="password" autocomplete="off" placeholder="本人的 Pushplus token（留空不改）" />
+              <label>观察仓资金上限 <input id="account-budget" type="number" min="1" step="100" /></label>
+              <button data-write-action disabled onclick="saveAccountSettings()">保存设置</button>
+              <button class="secondary" data-write-action disabled onclick="testAccountNotification()">发送微信测试</button>
+            </div>
+            <p id="account-binding" class="hint"></p>
+            <label>个人策略说明 <textarea id="account-notes" maxlength="4000" rows="2" placeholder="仅用于本账号的模型复核，不替代已配置的机械规则"></textarea></label>
+          </details>
+          <details>
+            <summary>我的个股买卖规则</summary>
+            <p class="hint">先添加观察股票，再设置规则。K阈值是指标提醒，不等于无条件买卖；止跌、行情时效、资金和T+1检查继续生效。所有百分比输入例如2代表2%。</p>
+            <div class="form-row">
+              <select id="rule-symbol" onchange="loadAccountRule()"><option value="">先添加股票</option></select>
+              <label><input id="rule-kdj-enabled" type="checkbox" /> K值提醒</label>
+              <select id="rule-mode"><option value="optimized">已保存研究阈值</option><option value="manual">自定义K阈值</option></select>
+              <label>低位K <input id="rule-k-low" type="number" min="0" max="99" step="0.1" /></label>
+              <label>高位K <input id="rule-k-high" type="number" min="1" max="100" step="0.1" /></label>
+            </div>
+            <div class="form-row">
+              <label><input id="rule-entry" type="checkbox" /> 启用到价后止跌买入检查</label>
+              <label>参考买价 <input id="rule-entry-price" type="number" min="0" step="0.01" /></label>
+              <label>止损价 <input id="rule-stop" type="number" min="0" step="0.01" /></label>
+              <label>观察仓止盈价 <input id="rule-target" type="number" min="0" step="0.01" /></label>
+            </div>
+            <div class="form-row">
+              <label><input id="rule-t-enabled" type="checkbox" /> 启用反T</label>
+              <label>冲高卖出(%) <input id="rule-spike" type="number" min="0.1" max="10" step="0.1" /></label>
+              <label>卖价下方回补(%) <input id="rule-gap" type="number" min="0.1" max="10" step="0.1" /></label>
+              <label>10分钟K先达 <input id="rule-t-k" type="number" min="50" max="100" step="1" /></label>
+              <label>反T比例(%) <input id="rule-allocation" type="number" min="1" max="50" step="1" /></label>
+              <label>每次最多(手) <input id="rule-lots" type="number" min="1" max="100" step="1" /></label>
+              <label>每日最多(轮) <input id="rule-cycles" type="number" min="1" max="20" step="1" /></label>
+              <button data-write-action disabled onclick="saveAccountRule()">保存本股票规则</button>
+            </div>
+            <p id="rule-status" class="hint"></p>
+            <details>
+              <summary>首次接入：登记已有持仓</summary>
+              <p class="hint">仅用于尚无起始仓位和成交记录的股票。今天新成交请使用下方“仓位录入”，不要重复登记。</p>
+              <div class="form-row">
+                <label>持仓确认日期 <input id="opening-date" type="date" /></label>
+                <input id="opening-lots" type="number" min="1" step="1" placeholder="实际持仓手数" />
+                <input id="opening-cost" type="number" min="0.01" step="0.01" placeholder="每股成本" />
+                <button data-write-action disabled onclick="saveAccountOpening()">确认起始持仓</button>
+              </div>
+            </details>
+          </details>
+          <details id="account-admin" hidden>
+            <summary>管理员：添加 / 管理账号</summary>
+            <p class="hint">名称可填写微信昵称或“弟弟”等备注，便于区分；内部账号ID不随改名变化，微信绑定与账本保持不变。创建第一个新账号后，所有持仓查询和修改都需要登录。管理员使用owner及服务器的写入令牌登录，新账号从空仓、空自选股开始。</p>
+            <div class="form-row">
+              <input id="new-account-id" placeholder="账号ID：小写字母开头" maxlength="32" />
+              <input id="new-account-name" placeholder="显示名称" maxlength="60" />
+              <button data-write-action disabled onclick="createMemberAccount()">创建账号</button>
+              <button class="secondary" onclick="loadMemberAccounts()">刷新账号列表</button>
+            </div>
+            <pre id="new-account-key" class="hint"></pre>
+            <div id="member-accounts"></div>
+          </details>
+        </div>
+      </section>
 
       <section class="card">
         <h2>观察列表</h2>
@@ -80,7 +156,7 @@
           </select>
           <input id="trade-lots" type="number" min="1" step="1" placeholder="手数" />
           <input id="trade-price" type="number" min="0" step="0.01" placeholder="成交价" />
-          <input id="trade-stop-loss" type="number" min="0.01" step="0.01" placeholder="买入止损价（中航不填）" title="已有持仓留空沿用原止损，不得补仓下移；新观察仓须明确止损" />
+          <input id="trade-stop-loss" type="number" min="0.01" step="0.01" placeholder="买入止损价（已明确豁免才不填）" title="已有持仓留空沿用原止损，不得补仓下移；新观察仓须明确止损" />
           <input id="trade-note" placeholder="备注，可选" />
           <button id="trade-submit" class="star" data-write-action disabled>提交仓位</button>
         </div>
@@ -108,7 +184,7 @@
       </section>
 
       <section class="card">
-        <h2>波段买卖分析 <span style="font-size:0.75rem;color:var(--accent)">中航光电 002179</span></h2>
+        <h2>波段买卖分析 <span id="band-symbol-label" style="font-size:0.75rem;color:var(--accent)">请选择本账号股票</span></h2>
         <p class="hint">策略：价格跌到≤B全仓买入，涨到≥S清仓卖出（基于每日最低价/最高价），复利滚动。步长0.1元，含0.05%手续费；只研究最近1—10年。</p>
         <div class="form-row" id="band-periods" style="flex-wrap:wrap; gap:6px;">
           <span style="line-height:36px;color:var(--text-muted)">时间段:</span>
@@ -155,6 +231,7 @@
         </div>
       </section>
     </main>
-    <script src="/static/app.js?v=20261119a"></script>
+    <script src="/static/accounts.js?v=20261203login"></script>
+    <script src="/static/app.js?v=20261203login"></script>
   </body>
 </html>

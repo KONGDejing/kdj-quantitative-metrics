@@ -6,6 +6,8 @@ from typing import Any
 
 import yaml
 
+from .account_context import scoped_path
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 CONFIG_PATH = BASE_DIR / "config.yaml"
 LOG_DIR = BASE_DIR / "logs"
@@ -36,10 +38,15 @@ _load_dotenv()
 
 
 def load_config() -> dict[str, Any]:
-    with CONFIG_PATH.open("r", encoding="utf-8") as f:
+    with scoped_path(CONFIG_PATH).open("r", encoding="utf-8") as f:
         return yaml.safe_load(f) or {}
 
 
 def save_config(config: dict[str, Any]) -> None:
-    with CONFIG_PATH.open("w", encoding="utf-8") as f:
+    path = scoped_path(CONFIG_PATH)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temporary = path.with_suffix(".yaml.tmp")
+    with temporary.open("w", encoding="utf-8") as f:
         yaml.safe_dump(config, f, allow_unicode=True, sort_keys=False)
+    temporary.chmod(0o600)
+    temporary.replace(path)

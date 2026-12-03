@@ -13,6 +13,13 @@ from src.api import protect_write_apis
 
 
 class ApiAuthTests(unittest.TestCase):
+    def setUp(self):
+        # These are single-owner compatibility tests, independent of whether
+        # the actual deployment has already enabled multiple accounts.
+        legacy_mode = patch.object(api, "multi_account_enabled", return_value=False)
+        legacy_mode.start()
+        self.addCleanup(legacy_mode.stop)
+
     @staticmethod
     def request(token: str | None = None, path: str = "/api/symbols") -> Request:
         headers = [] if token is None else [(b"x-api-key", token.encode())]
@@ -66,6 +73,14 @@ class ApiAuthTests(unittest.TestCase):
         with patch.object(api.state, "config", {"web": {"require_write_token": False}}):
             response = asyncio.run(protect_write_apis(self.request(), self.next_response))
         self.assertEqual(response.status_code, 200)
+
+    def test_multi_account_never_uses_legacy_anonymous_write_bypass(self) -> None:
+        with patch.object(api, "multi_account_enabled", return_value=True), patch.object(
+            api.state, "config", {"web": {"require_write_token": False}}
+        ):
+            for path in ("/api/symbols", "/api/current-symbol"):
+                response = asyncio.run(protect_write_apis(self.request(path=path), self.next_response))
+                self.assertEqual(response.status_code, 401)
 
 
 if __name__ == "__main__":

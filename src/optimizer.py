@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import json
 import threading
+from contextvars import copy_context
 from typing import Optional
 from datetime import datetime
 
 from .config import BASE_DIR
+from .account_context import current_account_id, scoped_path
 from .logger import app_logger
 
 BEST_PARAMS_PATH = BASE_DIR / "best_params.json"
@@ -26,13 +28,15 @@ MAX_DRAWDOWN_LIMIT = -0.45
 # 正在后台寻优的代码（避免重复触发）
 _pending: set[str] = set()
 _pending_lock = threading.Lock()
+_store_lock = threading.RLock()
 
 
 def load_best_params() -> dict:
-    if not BEST_PARAMS_PATH.exists():
+    path = scoped_path(BEST_PARAMS_PATH)
+    if not path.exists():
         return {}
     try:
-        return json.loads(BEST_PARAMS_PATH.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"))
     except Exception as exc:
         app_logger.warning("load best params failed: %s", exc)
         return {}
@@ -43,23 +47,28 @@ def get_best(symbol: str) -> Optional[dict]:
 
 
 def save_best(symbol: str, entry: dict) -> None:
-    data = load_best_params()
-    data[symbol] = entry
-    BEST_PARAMS_PATH.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    with _store_lock:
+        data = load_best_params()
+        data[symbol] = entry
+        path = scoped_path(BEST_PARAMS_PATH)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
 
 
 def remove_best(symbol: str) -> bool:
     """Remove a stale result after a symbol is excluded from KDJ decisions."""
-    data = load_best_params()
-    if symbol not in data:
-        return False
-    del data[symbol]
-    BEST_PARAMS_PATH.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    return True
+    with _store_lock:
+        data = load_best_params()
+        if symbol not in data:
+            return False
+        del data[symbol]
+        path = scoped_path(BEST_PARAMS_PATH)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
+        return True
 
 
 def optimization_enabled(symbol: str) -> bool:
@@ -120,10 +129,11 @@ def optimize_symbol_async(symbol: str, start_date: str = "2010-01-01") -> bool:
     if not optimization_enabled(symbol):
         app_logger.info("skip disabled KDJ optimization: %s", symbol)
         return False
+    key = f"{current_account_id()}:{symbol}"
     with _pending_lock:
-        if symbol in _pending:
+        if key in _pending:
             return False
-        _pending.add(symbol)
+        _pending.add(key)
 
     def _run():
         try:
@@ -132,12 +142,13 @@ def optimize_symbol_async(symbol: str, start_date: str = "2010-01-01") -> bool:
             app_logger.warning("optimize %s failed: %s", symbol, exc)
         finally:
             with _pending_lock:
-                _pending.discard(symbol)
+                _pending.discard(key)
 
-    threading.Thread(target=_run, daemon=True).start()
+    context = copy_context()
+    threading.Thread(target=context.run, args=(_run,), daemon=True).start()
     return True
 
 
 def is_pending(symbol: str) -> bool:
     with _pending_lock:
-        return symbol in _pending
+        return f"{current_account_id()}:{symbol}" in _pending

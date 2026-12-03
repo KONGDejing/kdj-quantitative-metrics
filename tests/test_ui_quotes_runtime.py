@@ -17,7 +17,7 @@ const node = id => nodes[id] ||= {innerHTML: '', textContent: '', addEventListen
 const context = {document: {getElementById: node, querySelectorAll: () => []}};
 vm.createContext(context);
 // Load declarations/listeners but do not start HTTP polling or auth actions.
-const source = fs.readFileSync('web/app.js', 'utf8').split('\ninitializeBandPeriods();')[0];
+const source = fs.readFileSync('web/app.js', 'utf8').split('\nstartDashboard();')[0];
 vm.runInContext(source, context);
 const quote = {price: 32.96, high: 33.58, low: 32.78, previous_close: 33.27, change_ratio: -0.0093,
   quote_time: '2026-09-29 11:30:00', status_label: '午间收盘', stale: false};

@@ -11,6 +11,7 @@ import pandas as pd
 
 from .backtest import FEE_RATE, SLIPPAGE
 from .config import BASE_DIR
+from .account_context import scoped_path
 from .kdj import calculate_kdj
 from .shadow_tracker import classify_price_regime
 
@@ -23,7 +24,7 @@ REBOUND_K_GRID = [20.0, 25.0, 30.0]
 
 
 def report_path(symbol: str) -> Path:
-    return RUNTIME_DIR / f"walk_forward_{symbol}.json"
+    return scoped_path(RUNTIME_DIR / f"walk_forward_{symbol}.json")
 
 
 def prepare_daily(df: pd.DataFrame) -> pd.DataFrame:

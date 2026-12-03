@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import re
+from math import isfinite
 from contextlib import asynccontextmanager
 from datetime import datetime, time as dt_time
 
@@ -14,6 +16,8 @@ from .config import WEB_DIR
 from .runner import monitor_loop, run_once
 from .live_quotes import quote_loop
 from .state import DuplicateTradeError, state
+from .account_context import OWNER, account_scope
+from .accounts import multi_account_enabled
 
 
 class SymbolPayload(BaseModel):
@@ -43,6 +47,9 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="KDJ Quantitative Metrics", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
 
+from .account_api import router as account_router
+app.include_router(account_router)
+
 
 def _is_unprotected_view_action(request: Request) -> bool:
     """Actions that only change the in-memory UI view, never config or trades."""
@@ -55,13 +62,40 @@ def _write_token_required() -> bool:
 
 @app.middleware("http")
 async def protect_write_apis(request: Request, call_next):
+    from .account_auth import COOKIE, authenticate
+    if not request.url.path.startswith("/api/"):
+        return await call_next(request)
+    try:
+        multi = multi_account_enabled()
+        identity = authenticate(request)
+    except Exception:
+        return JSONResponse(status_code=503, content={"detail": "账号服务暂不可用，请联系管理员"})
+    public = request.url.path in {"/api/auth/status", "/api/auth/login"}
+    if multi and not identity and not public:
+        return JSONResponse(status_code=401, content={"detail": "请先登录自己的账号"})
+    # Several research filenames use stock codes; reject path traversal before
+    # reaching either public market caches or account-private report files.
+    for field in ("symbol", "code"):
+        value = request.query_params.get(field)
+        if value is not None and not re.fullmatch(r"\d{6}", value):
+            return JSONResponse(status_code=400, content={"detail": "股票代码须为6位数字"})
+    if request.url.path.startswith(("/api/optimize/", "/api/research/walk-forward/", "/api/research/stage-capital/")):
+        if not re.fullmatch(r"\d{6}", request.url.path.rsplit("/", 1)[-1]):
+            return JSONResponse(status_code=400, content={"detail": "股票代码须为6位数字"})
     is_write = request.url.path.startswith("/api/") and request.method.upper() in {"POST", "PUT", "PATCH", "DELETE"}
-    if is_write and _write_token_required() and not _is_unprotected_view_action(request):
-        from .auth import verify_write_token
-        provided = request.headers.get("X-API-Key")
-        if not verify_write_token(provided):
+    if is_write:
+        origin = request.headers.get("origin")
+        if origin and origin.rstrip("/") != str(request.base_url).rstrip("/"):
+            return JSONResponse(status_code=403, content={"detail": "不允许跨站修改账号数据"})
+        if request.cookies.get(COOKIE) and request.headers.get("content-type", "").split(";")[0] != "application/json":
+            return JSONResponse(status_code=415, content={"detail": "写入请求须使用application/json"})
+    with account_scope(identity or OWNER):
+        request.state.account_id = identity
+        if not public and not identity and is_write and _write_token_required() and not _is_unprotected_view_action(request):
             return JSONResponse(status_code=401, content={"detail": "写入操作需要有效的X-API-Key"})
-    return await call_next(request)
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
 
 @app.get("/")
@@ -71,13 +105,22 @@ def index():
 
 @app.get("/api/status")
 def status():
-    return state.snapshot()
+    from .accounts import account_info
+    return {**state.snapshot(), "account": account_info()}
 
 
 @app.get("/api/auth/status")
-def write_auth_status():
+def write_auth_status(request: Request):
     from .auth import auth_status
-    return auth_status(required=_write_token_required())
+    from .accounts import account_info
+    identity = getattr(request.state, "account_id", None)
+    multi = multi_account_enabled()
+    if multi:
+        return {"multi_account": True, "login_required": not bool(identity),
+                "authenticated": bool(identity), "write_token_required": not bool(identity),
+                "account": account_info(identity) if identity else None}
+    return {**auth_status(required=_write_token_required()), "multi_account": False,
+            "login_required": False, "authenticated": bool(identity), "account": account_info(OWNER)}
 
 
 @app.post("/api/auth/verify")
@@ -261,7 +304,10 @@ def optimize(symbol: str):
 
 @app.delete("/api/symbols/{code}")
 def remove_symbol(code: str):
-    state.remove_symbol(code)
+    try:
+        state.remove_symbol(code)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     return {"ok": True}
 
 
@@ -340,13 +386,27 @@ def trade_report(payload: dict):
     """记录人工买卖结果，用于次日 T+1 操作指引计算可买/可卖仓位。"""
     code = str(payload.get("code", "")).strip()
     side = str(payload.get("side", "")).strip()
-    lots = int(payload.get("lots", 0))
+    raw_lots = payload.get("lots", 0)
+    try:
+        lots = int(raw_lots)
+        if isinstance(raw_lots, bool) or float(raw_lots) != lots:
+            raise ValueError()
+    except (ValueError, TypeError, OverflowError):
+        raise HTTPException(status_code=400, detail="手数必须为正整数")
     price = payload.get("price")
     note = payload.get("note")
     bucket = str(payload.get("bucket", "auto"))
     confirm_duplicate = bool(payload.get("confirm_duplicate", False))
-    if not code:
-        raise HTTPException(status_code=400, detail="code 不能为空")
+    if not re.fullmatch(r"\d{6}", code):
+        raise HTTPException(status_code=400, detail="股票代码须为6位数字")
+    try:
+        if not isfinite(float(price)) or float(price) <= 0:
+            raise ValueError()
+    except (ValueError, TypeError, OverflowError):
+        raise HTTPException(status_code=400, detail="成交价必须为有效正数")
+    from .account_context import current_account_id
+    if current_account_id() != OWNER and not any(str(s["code"]) == code for s in state.symbols):
+        raise HTTPException(status_code=400, detail="请先添加到本账号观察列表")
     try:
         result = state.report_trade(
             code, side, lots, price=price, note=note, bucket=bucket,

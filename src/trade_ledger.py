@@ -173,7 +173,11 @@ def replay_position(
                 # sell layers coexist, the higher/latest layer normally reaches
                 # its buyback price first; FIFO would incorrectly pair that buy
                 # with an older, lower sell price and report a false loss.
-                for pending in reversed(pending_core_sales):
+                sales = list(reversed(pending_core_sales))
+                preferred_ids = trade.get("buyback_sell_ids") or []
+                if preferred_ids:
+                    sales.sort(key=lambda sale: sale["trade_id"] not in preferred_ids)
+                for pending in sales:
                     if remaining_buy <= 1e-9:
                         break
                     matched = min(float(pending["lots"]), remaining_buy)
