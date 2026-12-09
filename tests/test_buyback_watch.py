@@ -73,6 +73,44 @@ class BuybackWatchTests(unittest.TestCase):
             self.observe(33.49)
             self.assertIn("11-02 卖出 34.00 元 → 回补 33.49 元", push.call_args.args[2])
 
+    def test_review_layer_is_wechat_only_and_once_across_days(self):
+        watch = self.position["reverse_t"]["buyback_watch"]
+        watch["review_only"] = {"b": "2026-11-19"}
+        self.position["pending_orders"] = [{"id": "old", "side": "buy", "lots": 1,
+            "limit_price": 33.40, "status": "open", "placed_at": "2026-11-19",
+            "linked_sell_trade_id": "b"}]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "state.json"
+            with patch.object(runner, "load_runtime_state", partial(runtime_state.load_runtime_state, path=path)), \
+                 patch.object(runner, "mark_task_channel", partial(runtime_state.mark_task_channel, path=path)), \
+                 patch.object(notifier, "send_email") as mail, \
+                 patch.object(notifier, "send_pushplus", side_effect=[False, True]) as push:
+                self.observe(33.30)  # Neither at target nor a live buy order for this layer.
+                self.observe(33.29, "20261119100000")  # Stale quotes never trigger.
+                push.assert_not_called()
+                self.observe(33.29)
+                self.assertIn("不是买入指令", push.call_args.args[2])
+                self.observe(33.30)
+                self.assertIn("此前已到价，当前已回升", push.call_args.args[2])
+                self.now = datetime(2026, 11, 20, 10, 15)
+                self.observe(33.29, "20261120101500")
+                self.assertEqual(push.call_count, 2)
+                mail.assert_not_called()
+
+    def test_review_layer_cannot_generate_a_buyback_plan(self):
+        self.position["reverse_t"]["buyback_watch"]["review_only"] = {"a": "2026-11-19", "b": "2026-11-19", "c": "2026-11-19"}
+        plan = build_reverse_t_plan(
+            position=self.position,
+            ledger=replay_position(self.position, as_of="2026-11-19", strict=True),
+            daily_series=[{"date": "2026-11-18", "close": 34, "high": 35, "low": 33}],
+            intraday_series=[{"timestamp": "2026-11-19 10:10:00", "close": 33.20,
+                              "high": 33.3, "low": 33.20, "k": 30}],
+            decision_date="2026-11-19", execution_enabled=True,
+        )
+        self.assertEqual(plan["decision"]["action"], "review_core_buyback")
+        self.assertEqual(plan["decision"]["max_lots"], 0)
+        self.assertEqual(len(plan["price_plan"]["buyback_layers"]), 3)
+
     def test_recorded_fill_removes_its_sale_from_combined_pnl(self):
         state = AppState.__new__(AppState)
         state._lock = Lock()

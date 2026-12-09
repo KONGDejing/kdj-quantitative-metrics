@@ -931,10 +931,33 @@ def _send_buyback_watch_alerts(config: dict, quotes: dict, now: datetime) -> Non
         layers = pending_buyback_layers(rule, ledger)
         if not layers:
             continue
+        channels = (config.get("alert") or {}).get("channels") or []
+        review_ids = {row["sell_trade_id"] for row in layers if row.get("review_only")}
+        runtime = load_runtime_state()
+        tasks = runtime["tasks"]
+        if "pushplus" in channels:
+            for row in layers:
+                if not row.get("review_only"):
+                    continue
+                armed_on, target = row["armed_on"], row["profit_buyback"]
+                if not armed_on or day < armed_on or not isfinite(target) or target <= 0:
+                    continue
+                key = f"buyback_review:{code}:{row['sell_trade_id']}:{target:.2f}"
+                receipt = tasks.get(f"{armed_on}:{key}", {}).get("channels", {}).get("pushplus", {})
+                if receipt.get("ok") or (price > target and not receipt):
+                    continue
+                name = names.get(str(code)) or str(code)
+                context = "此前已到价，当前已回升。" if price > target else "已到观察价。"
+                content = (f"{name}（{code}）现价 {price:.2f} 元，报价时间 {quote['quote_time']}。{context}\n"
+                           f"{format_buyback_layer(row)}。\n只提醒，未挂单，不自动买入。")
+                ok = bool(send_pushplus(config, f"{name}到价观察", content))
+                mark_task_channel(key, armed_on, "pushplus", ok)
         targets = [(row["sell_trade_id"], row["profit_buyback"], format_buyback_layer(row))
-                   for row in layers]
+                   for row in layers if not row.get("review_only")]
         for order in active_pending_orders(position, day):
             if order.get("side") != "buy" or order.get("bucket") == "tactical":
+                continue
+            if order.get("linked_sell_trade_id") in review_ids:
                 continue
             limit = order.get("limit_price")
             if not limit or any(row["profit_buyback"] == limit for row in layers):
@@ -944,8 +967,6 @@ def _send_buyback_watch_alerts(config: dict, quotes: dict, now: datetime) -> Non
                 order_key = order.get("id") or f"{order.get('placed_at', day)}-{limit}-{lots}"
                 targets.append((f"order-{order_key}", limit, f"已挂回补买单 {limit:.2f} 元，请核对成交。"))
         name = names.get(str(code)) or str(code)
-        runtime = load_runtime_state()
-        tasks = runtime["tasks"]
         goal = buyback_restore_lots(ledger)
         position_note = f"当前持仓 {held} 手，回补后恢复 {goal} 手，待回补 {goal - held} 手。"
         stop = stop_price(position)
@@ -953,7 +974,7 @@ def _send_buyback_watch_alerts(config: dict, quotes: dict, now: datetime) -> Non
             price <= stop or stop_latched(position, runtime.get("stop_loss_breaches", {}).get(str(code)))
         ):
             position_note += "本轮已触发止损，暂停回补。"
-        for channel in (config.get("alert") or {}).get("channels") or []:
+        for channel in channels:
             sender = {"email": send_email, "pushplus": send_pushplus}.get(channel)
             if sender is None:
                 continue
@@ -977,6 +998,61 @@ def _send_buyback_watch_alerts(config: dict, quotes: dict, now: datetime) -> Non
                 ok = bool(sender(config, title, "\n".join(content)))
                 for key in keys:
                     mark_task_channel(key, day, channel, ok)
+
+
+def _send_expansion_watch_alerts(config: dict, quotes: dict, now: datetime) -> None:
+    """Fresh price-zone facts, persisted per account/day/channel; no trade writes."""
+    from .expansion_watch import expansion_message, expansion_settings
+    from .live_quotes import market_session, quote_view
+    from .notifier import send_email, send_pushplus
+
+    if market_session(now, config)["phase"] != "trading":
+        return
+    day = now.date().isoformat()
+    names = {str(s["code"]): str(s.get("name") or s["code"]) for s in config.get("symbols") or []}
+    channels = [c for c in (config.get("alert") or {}).get("channels", []) if c in {"email", "pushplus"}]
+    if not channels:
+        return
+    for raw_code, position in ((config.get("trade_plan") or {}).get("positions") or {}).items():
+        code = str(raw_code)
+        if code not in names or position.get("strategy_mode") != "expand_base":
+            continue
+        try:
+            rule = expansion_settings(position)
+            if rule is None:
+                continue
+            quote = quote_view(quotes.get(code), now, config)
+            if quote["status"] != "fresh":
+                continue
+            ledger = replay_position(position, as_of=day, strict=True)
+            if max(int(ledger["core_target_lots"]), int(ledger["total_lots"])) >= rule["target_lots"]:
+                continue
+            task = f"expansion_watch:{code}:{rule['lower']:.2f}:{rule['upper']:.2f}:{rule['target_lots']}"
+            receipts = ((load_runtime_state().get("tasks") or {}).get(f"{day}:{task}") or {}).get("channels") or {}
+            remaining = [c for c in channels if not receipts.get(c, {}).get("ok")]
+            if not remaining:
+                continue
+            inside = rule["lower"] <= float(quote["price"]) <= rule["upper"]
+            if not inside and not any(c in receipts for c in remaining):
+                continue
+            plan = None
+            if inside:
+                try:
+                    plan = _build_deterministic_plan({"code": code, "name": names[code]}, config, day)
+                except Exception:
+                    app_logger.warning("expansion plan unavailable; price-zone fact will still be sent: %s", code)
+            content = expansion_message(code=code, name=names[code], rule=rule, ledger=ledger,
+                                        quote=quote, plan=plan, inside=inside)
+            title = f"{names[code]}进入扩仓区间" if inside else f"{names[code]}扩仓到价补充通知"
+            for channel in remaining:
+                try:
+                    ok = bool({"email": send_email, "pushplus": send_pushplus}[channel](config, title, content))
+                except Exception:
+                    ok = False
+                    app_logger.warning("expansion reminder send failed: symbol=%s channel=%s", code, channel)
+                mark_task_channel(task, day, channel, ok, detail=None if ok else "send failed")
+        except (ValueError, TypeError, KeyError):
+            app_logger.warning("expansion reminder skipped: invalid configuration or ledger for %s", code)
 
 
 def _maybe_send_reverse_t_alert(

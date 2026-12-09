@@ -80,11 +80,12 @@ def poll_quotes_once(*, shared_quotes: dict | None = None) -> None:
         state.update_quotes(quotes, error="部分实时报价缺失" if missing else None)
         refresh_market_risk(state.config, quotes=quotes)
         if market_session(datetime.now(), state.config)["phase"] == "trading":
-            from .runner import _maybe_send_observation_exit_alerts, _send_buyback_watch_alerts
+            from .runner import _maybe_send_observation_exit_alerts, _send_buyback_watch_alerts, _send_expansion_watch_alerts
             _maybe_send_observation_exit_alerts(
                 state.config, int(state.config.get("alert", {}).get("cooldown_seconds", 600)), quotes=quotes,
             )
             _send_buyback_watch_alerts(state.config, quotes, datetime.now())
+            _send_expansion_watch_alerts(state.config, quotes, datetime.now())
     except Exception as exc:
         state.update_quotes({}, error="实时报价拉取失败")
         app_logger.warning("independent quote refresh failed: %s", exc)

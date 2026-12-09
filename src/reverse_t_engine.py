@@ -18,7 +18,9 @@ def _floor_price(value: float) -> float:
 
 
 def pending_buyback_layers(config: dict, ledger: dict) -> list[dict]:
-    prices = (config.get("buyback_watch") or {}).get("prices") or {}
+    watch = config.get("buyback_watch") or {}
+    prices = watch.get("prices") or {}
+    review_only = watch.get("review_only") or {}
     gap = min(0.10, max(0.001, float(config.get("buyback_gap_ratio") or 0.015)))
     layers = []
     for batch in ledger.get("pending_core_buyback_batches") or []:
@@ -32,6 +34,8 @@ def pending_buyback_layers(config: dict, ledger: dict) -> list[dict]:
             "profit_buyback": float(prices[sale_id]) if sale_id in prices else _floor_price(sell_price * (1 - gap)),
             "watched": sale_id in prices,
         })
+        if sale_id in review_only:
+            layers[-1].update(review_only=True, armed_on=str(review_only[sale_id]))
     if layers and all(layer["watched"] for layer in layers):
         layers.sort(key=lambda layer: layer["profit_buyback"], reverse=True)
     return layers
@@ -51,6 +55,9 @@ def buyback_restore_lots(ledger: dict) -> int:
 
 
 def format_buyback_layer(row: dict) -> str:
+    if row.get("review_only"):
+        return (f"{row['sell_date']} 卖出 {row['sell_reference']:.2f} 元"
+                f" → {row['profit_buyback']:.2f} 元到价观察，{row['lots']} 手；不是买入指令")
     return (f"{row['sell_date']} 卖出 {row['sell_reference']:.2f} 元"
             f" → 回补 {row['profit_buyback']:.2f} 元，{row['lots']} 手")
 
@@ -227,7 +234,8 @@ def build_reverse_t_plan(
     )
     pending = int(ledger.get("pending_core_buyback_lots", 0) or 0)
     layers = pending_buyback_layers(config, ledger)
-    active_batch = layers[0] if layers else {}
+    active_batch = next((row for row in layers if not row.get("review_only")), {})
+    review_ids = {row["sell_trade_id"] for row in layers if row.get("review_only")}
     reference_sell = active_batch.get("sell_reference", ledger.get("pending_core_sell_reference_price"))
     active_batch_lots = int(active_batch.get("lots", pending) or pending)
     latest_intraday = intraday[-1] if intraday else None
@@ -349,11 +357,20 @@ def build_reverse_t_plan(
             }
             plan["cancel_conditions"] = ["空仓期间不因上一笔卖出价格强行追回"]
             return plan
+        if layers and not active_batch:
+            if sell_ready:
+                apply_sell_decision()
+            else:
+                plan["decision"] = {"status": "watch", "action": "review_core_buyback", "max_lots": 0,
+                                    "summary": "待补回批次仅做价格观察，到价不生成买入建议。"}
+                plan["price_plan"] = {"buyback_layers": layers}
+            return plan
         open_buy_order = next((
             item for item in position.get("pending_orders") or []
             if str(item.get("status") or "open").lower() == "open"
             and str(item.get("side") or "").lower() == "buy"
             and str(item.get("bucket") or "core").lower() != "tactical"
+            and item.get("linked_sell_trade_id") not in review_ids
         ), None)
         if open_buy_order:
             linked_sell_id = open_buy_order.get("linked_sell_trade_id")

@@ -10,6 +10,7 @@ from .trade_fees import estimate_trade_fee
 from .trade_ledger import LOT_SIZE, replay_position
 from .stop_loss import enforce_stop_loss
 from .market_risk import quote_fresh
+from .expansion_watch import apply_expansion_limits
 
 
 ENGINE_VERSION = "1.0"
@@ -429,7 +430,7 @@ def _build_signal_plan(
         reverse_decision = dict((plan.get("reverse_t") or {}).get("decision") or {})
         reverse_price_plan = (plan.get("reverse_t") or {}).get("price_plan")
         if reverse_price_plan and reverse_decision.get("action") in {
-            "wait_buyback", "buyback_core", "protective_buyback",
+            "wait_buyback", "buyback_core", "protective_buyback", "review_core_buyback",
         }:
             plan["decision"] = {
                 **reverse_decision,
@@ -584,6 +585,7 @@ def build_decision_plan(*, market_risk: Optional[dict] = None, live_quote: Optio
     Offline research may omit market_risk; all live callers provide it.
     """
     plan = _build_signal_plan(**kwargs)
+    apply_expansion_limits(plan, kwargs["position"], live_quote)
     risk = market_risk or {}
     plan["market_risk"] = risk
     orders = [o for o in plan["facts"]["pending_orders"] if o.get("side") == "buy"]
@@ -756,6 +758,15 @@ def format_decision_plan(plan: dict[str, Any]) -> str:
                      "不等待K值确认；当日买入受T+1限制，成交价不保证。")
     else:
         lines.append("强制止损价：缺失；禁止新增买入或反T回补，先补齐风险计划。")
+    expansion = plan.get("expansion_watch") or {}
+    if expansion.get("enabled"):
+        if expansion.get("error"):
+            lines.append("新增扩仓：配置无效，暂停新增并检查价格区间与目标手数。")
+        else:
+            lines.append(
+                f"新增扩仓：仅{expansion['lower']:.2f}—{expansion['upper']:.2f}元区间内按原条件评估，"
+                f"下一阶段目标{expansion['target_lots']}手；到价不等于自动买入，原反T盈利回补单独执行。"
+            )
     source_labels = {
         "akshare_daily": "主日线源",
         "sina_daily": "新浪日线",
@@ -832,6 +843,7 @@ def format_decision_plan(plan: dict[str, Any]) -> str:
             "sell_core_for_reverse_t": "冲高卖出老仓",
             "wait_limit_sell": "等待现有卖出挂单",
             "wait_buyback": "等待回补",
+            "review_core_buyback": "仅到价观察",
             "wait_limit_buy": "等待现有回补挂单",
             "wait_new_entry": "空仓等待新买点",
             "buyback_core": "盈利回补",
