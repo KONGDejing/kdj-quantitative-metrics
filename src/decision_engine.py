@@ -652,6 +652,68 @@ def build_decision_plan(*, market_risk: Optional[dict] = None, live_quote: Optio
                              for_next_session=bool(kwargs.get("for_next_session")))
 
 
+def format_wechat_plan(plan: dict[str, Any]) -> str:
+    """A short rendering of the same facts and decision, not another strategy."""
+    symbol, facts, decision = plan["symbol"], plan["facts"], plan["decision"]
+    ledger, t1 = facts["ledger"], facts["t1"]
+    market = plan["market"]
+    reverse = plan.get("reverse_t") or {}
+    price = plan.get("price_plan") or {}
+    layers = (reverse.get("price_plan") or {}).get("buyback_layers") or price.get("buyback_layers") or []
+    status = {"blocked": "暂停／复核", "executable": "有条件可执行", "watch": "等待，不主动挂单"}.get(decision.get("status"), "不操作")
+    lines = [f"{symbol['name']}({symbol['code']})｜{status}", str(decision.get("summary") or "暂无有效动作。")]
+
+    def fill(row):
+        side = "买入" if row.get("side") == "buy" else "卖出"
+        return f"{_day(row.get('reported_at'))} {side}{row['lots']}手@{float(row['price']):.2f}元"
+
+    trades = facts.get("today_trades") or []
+    latest = facts.get("latest_trade")
+    lines.append("当日入账：" + "；".join(map(fill, trades)) if trades else
+                 "最近入账：" + (fill(latest) if latest else "无成交记录"))
+    lines.append(f"账本持仓{ledger['total_lots']}手｜当日可卖{t1['sellable_lots_now']}手、锁定{t1['locked_lots_now']}手｜"
+                 f"下一交易时段现有仓可卖{t1['sellable_lots_next_session']}手。")
+    if ledger.get("breakeven_cost") is not None:
+        lines[-1] += f" 账本保本{ledger['breakeven_cost']:.3f}元。"
+    orders = facts.get("pending_orders") or []
+    order_text = "；".join(f"{'买' if order['side'] == 'buy' else '卖'}{order['lots']}手@{order['limit_price']:.2f}元" for order in orders)
+    lines.append("已登记有效委托：" + (order_text or "无；到价不等于成交"))
+    if layers:
+        normal = sorted((row for row in layers if not row.get("review_only")), key=lambda row: row["profit_buyback"], reverse=True)
+        refs = [f"{row['sell_reference']:.2f}→{row['profit_buyback']:.2f}元×{row['lots']}手" for row in normal[:3]]
+        if len(normal) > 3:
+            refs.append(f"其余{len(normal)-3}档见收盘清单")
+        if refs:
+            lines.append("待回补参考（不是挂单）：" + "；".join(refs))
+        review = [f"{row['profit_buyback']:.2f}元" for row in layers if row.get("review_only")]
+        if review:
+            lines.append("仅到价观察，不给买入指令：" + "、".join(review))
+    if price.get("execution") == "limit_zone":
+        lines.append(f"限价参考{price['lower']:.2f}—{price['upper']:.2f}元，最多{decision['max_lots']}手；超出区间不追。")
+    elif price.get("execution") == "final_exit":
+        lines.append(f"最终退出线{price['target']:.2f}元，可卖上限{decision['max_lots']}手。")
+    elif price.get("execution") == "stop_exit":
+        lines.append("止损退出以届时可成交报价为准，T+1锁定部分另行处理。")
+    elif price.get("execution") == "next_session_open":
+        lines.append(f"下一交易时段开盘按条件处理，最多{decision['max_lots']}手。")
+    signal = reverse.get("signal") or {}
+    if reverse.get("enabled") and signal.get("spike_price") is not None:
+        lines.append(f"反T冲高参考{signal['spike_price']:.2f}元；新开反T当前可用额度{signal.get('available_lots', 0)}手，仍须满足K拐头等条件。")
+    stop = plan.get("stop_loss") or {}
+    if stop.get("price") is not None:
+        lines.append(f"已设止损{stop['price']:.2f}元。")
+    expansion = plan.get("expansion_watch") or {}
+    if expansion.get("enabled"):
+        lines.append("扩仓设置无效，暂停新增。" if expansion.get("error") else
+                     f"新增扩仓观察{expansion['lower']:.2f}—{expansion['upper']:.2f}元；到价不等于可买。")
+    if market.get("confirmed_daily"):
+        lines.append(f"正式日线 {plan['signal_date']} 收{market['close']:.2f}元，K={market['k']:.2f}。")
+    failures = [gate["detail"] for gate in plan.get("gates", []) if not gate["passed"] and gate.get("severity") == "block"]
+    if failures:
+        lines.append("限制：" + "；".join(failures[:2]))
+    return "\n".join(lines)
+
+
 def format_decision_plan(plan: dict[str, Any]) -> str:
     """Render the deterministic plan in the fixed trade-memory order."""
     symbol = plan["symbol"]
@@ -699,8 +761,7 @@ def format_decision_plan(plan: dict[str, Any]) -> str:
     reverse_t = plan.get("reverse_t") or {}
     if reverse_t.get("enabled"):
         lines.append(
-            f"当前真实持仓：总{ledger['total_lots']}手；至少保留{reverse_t.get('core_floor_lots', 0)}手，"
-            f"最多{reverse_t.get('quota_lots', 0)}手做反T；账本重算保本成本{ledger.get('breakeven_cost') or 0:.3f}。"
+            f"账本持仓：总{ledger['total_lots']}手；账本重算保本成本{ledger.get('breakeven_cost') or 0:.3f}。"
         )
     elif plan.get("strategy_scope") == "long_term":
         average_cost = ledger.get("average_entry_cost")

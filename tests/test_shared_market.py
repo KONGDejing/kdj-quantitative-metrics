@@ -39,7 +39,7 @@ class SharedMarketTests(unittest.TestCase):
             self.assertEqual(fetch.call_count, 2)
 
     def test_quote_union_is_reused_by_each_account_subset(self):
-        with patch("src.shared_market.data_provider.fetch_realtime_quotes", return_value={
+        with patch("src.shared_market.is_session_date", return_value=False), patch("src.shared_market.data_provider.fetch_realtime_quotes", return_value={
             "600498": {"price": 10}, "002179": {"price": 20}
         }) as fetch:
             shared_market.fetch_realtime_quotes(["600498", "002179"])

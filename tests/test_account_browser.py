@@ -1,6 +1,7 @@
 """Real Chrome smoke test with two isolated browser contexts and fake accounts."""
 from __future__ import annotations
 
+from datetime import date, timedelta
 import json
 import os
 import shutil
@@ -16,6 +17,7 @@ import uvicorn
 
 from src.api import app
 from src import accounts
+from src.trading_calendar import calendar_status
 from tests.test_accounts import AccountFixture
 
 
@@ -39,6 +41,9 @@ class AccountBrowserTests(AccountFixture):
         session.trust_env = False
         periods = {"periods": [{"label": "近1年", "start_date": "2025-12-02"}],
                    "earliest_date": "2020-01-01", "latest_date": "2026-12-02"}
+        trade_day = date.today()
+        while calendar_status(trade_day)["verified"] and not calendar_status(trade_day)["is_session"]:
+            trade_day -= timedelta(days=1)
         try:
             with patch("src.band_analysis.available_periods", return_value=periods):
                 thread.start()
@@ -89,7 +94,11 @@ async function login(s,id,key,name=id) {
   await until(a,"loadedAccountRule?.code === '600498'");
   await evaluate(a,"document.getElementById('rule-mode').value='manual';document.getElementById('rule-k-low').value='12';document.getElementById('rule-stop').value='9';saveAccountRule()");
   assert.equal(await evaluate(a,"(async()=> (await requestJson('/api/account/rules/600498')).kdj_lower)()"),12);
-  await evaluate(a,"document.getElementById('trade-code').value='600498';document.getElementById('trade-side').value='buy';document.getElementById('trade-lots').value='1';document.getElementById('trade-price').value='10';document.getElementById('trade-stop-loss').value='9';document.getElementById('trade-submit').click();");
+  await evaluate(a,`window.confirm = text => {window.tradePreviewText=text; return false;};document.getElementById('trade-date').value=${JSON.stringify(process.env.TRADE_DAY)};document.getElementById('trade-code').value='600498';document.getElementById('trade-side').value='buy';document.getElementById('trade-lots').value='1';document.getElementById('trade-price').value='10';document.getElementById('trade-stop-loss').value='9';document.getElementById('trade-submit').click();`);
+  await until(a,"document.getElementById('trade-status').textContent.includes('已取消')");
+  assert.equal(await evaluate(a,"window.tradePreviewText.includes('持仓 1 手')"),true);
+  assert.equal(await evaluate(a,"(async()=> (await requestJson('/api/trade-ledger?symbol=600498')).ledgers['600498'].total_lots)()"),0);
+  await evaluate(a,"window.confirm = () => true; document.getElementById('trade-submit').click();");
   await until(a,"document.getElementById('trade-status').textContent.includes('已记录')");
   assert.equal(await evaluate(a,"(async()=> (await requestJson('/api/trade-ledger?symbol=600498')).ledgers['600498'].total_lots)()"),1);
   assert.equal(await evaluate(b,"(async()=> Object.keys((await requestJson('/api/trade-ledger')).ledgers).length)()"),0);
@@ -101,7 +110,7 @@ async function login(s,id,key,name=id) {
 '''
                 result = subprocess.run(["node", "-e", script], env={**os.environ,
                     "CDP_URL": debug["webSocketDebuggerUrl"], "WEB_URL": f"http://127.0.0.1:{web_port}/",
-                    "ALICE_KEY": self.credentials["alice"], "BOB_KEY": self.credentials["bob"]},
+                    "ALICE_KEY": self.credentials["alice"], "BOB_KEY": self.credentials["bob"], "TRADE_DAY": trade_day.isoformat()},
                     capture_output=True, text=True, timeout=60)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         finally:

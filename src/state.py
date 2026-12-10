@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from hashlib import sha256
+import json
+from math import isfinite
 from threading import Lock, RLock
 from typing import Any, Optional
 from uuid import uuid4
@@ -21,6 +23,10 @@ class DuplicateTradeError(ValueError):
     def __init__(self, existing_trade: dict[str, Any]):
         super().__init__("同一交易日已有方向、手数、价格和仓位类别相同的成交")
         self.existing_trade = deepcopy(existing_trade)
+
+
+class TradePreviewChanged(ValueError):
+    """A preview must be refreshed after another write or a date change."""
 
 
 class AppState:
@@ -244,20 +250,42 @@ class AppState:
 
     def report_trade(self, code: str, side: str, lots: int, price: Optional[float] = None,
                      note: Optional[str] = None, bucket: str = "auto",
-                     confirm_duplicate: bool = False, stop_loss: Optional[float] = None) -> dict[str, Any]:
+                     confirm_duplicate: bool = False, stop_loss: Optional[float] = None,
+                     trade_date: Optional[str] = None, buyback_sell_ids: Optional[list[str]] = None,
+                     preview: bool = False, expected_revision: Optional[str] = None) -> dict[str, Any]:
         side = side.strip().lower()
         if side not in {"buy", "sell"}:
             raise ValueError("side 必须是 buy 或 sell")
         if lots <= 0:
             raise ValueError("lots 必须大于 0")
-        if price is None or float(price) <= 0:
+        if price is None or not isfinite(float(price)) or float(price) <= 0:
             raise ValueError("price 必须是有效成交价")
 
         with self._lock:
-            trade_plan = self.config.setdefault("trade_plan", {})
-            positions = trade_plan.setdefault("positions", {})
+            now = datetime.now()
+            today = now.date().isoformat()
+            actual_day = trade_date if trade_date is not None else today
+            try:
+                valid_date = isinstance(actual_day, str) and date.fromisoformat(actual_day).isoformat() == actual_day and actual_day <= today
+            except ValueError:
+                valid_date = False
+            if not valid_date:
+                raise ValueError("成交日期须为YYYY-MM-DD且不晚于今天")
+            from .trading_calendar import calendar_status
+            calendar = calendar_status(actual_day, self.config)
+            if trade_date is not None and calendar["verified"] and not calendar["is_session"]:
+                raise ValueError("成交日期不是A股交易日")
+            positions = ((self.config.get("trade_plan") or {}).get("positions") or {})
             position_key = next((key for key in positions if str(key) == code), code)
-            pos = positions.setdefault(position_key, {})
+            pos = deepcopy(positions.get(position_key) or {})
+            normalized_bucket = str(bucket or "auto").strip().lower()
+            if normalized_bucket not in {"auto", "core", "tactical"}:
+                raise ValueError("bucket 必须是 auto、core 或 tactical")
+            revision = sha256(json.dumps([pos, today, code, side, lots, float(price), note, normalized_bucket,
+                                          actual_day, confirm_duplicate, stop_loss, buyback_sell_ids],
+                                         sort_keys=True, default=str).encode()).hexdigest()
+            if expected_revision is not None and expected_revision != revision:
+                raise TradePreviewChanged("成交内容或账本已变化，请重新预览后再提交")
 
             # A first trade must start from an explicit empty ledger. Otherwise
             # the compatibility summary becomes the next replay's opening and
@@ -265,8 +293,10 @@ class AppState:
             if not pos.get("opening") and not pos.get("trade_history") and not (
                 pos.get("base_lots_remaining", pos.get("base_lots", 0)) or pos.get("t_lots_held", 0)
             ):
-                pos["opening"] = {"as_of": datetime.now().date().isoformat(),
+                pos["opening"] = {"as_of": actual_day,
                                   "core_lots": 0, "t_lots": 0, "cost_per_share": 0}
+            if actual_day < str((pos.get("opening") or {}).get("as_of") or "1900-01-01")[:10]:
+                raise ValueError("成交日期早于起始账本，不能补录")
 
             if stop_loss is not None:
                 if side != "buy":
@@ -277,17 +307,18 @@ class AppState:
                 if error:
                     raise ValueError(error)
                 existing_stop = stop_price(pos)
-                existing_lots = replay_position(pos, as_of=datetime.now().strftime("%Y-%m-%d"))["total_lots"]
+                existing_lots = replay_position(pos, as_of=today)["total_lots"]
                 if existing_lots and existing_stop is not None and float(stop_loss) < existing_stop:
                     raise ValueError("已有持仓止损不得随补仓下移；请保留原止损价")
 
-            reported_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            normalized_bucket = str(bucket or "auto").strip().lower()
-            if normalized_bucket not in {"auto", "core", "tactical"}:
-                raise ValueError("bucket 必须是 auto、core 或 tactical")
+            recorded_at = now.strftime("%Y-%m-%d %H:%M:%S")
+            # Legacy readers use reported_at as execution date. A date-only fill
+            # must not invent an intraday time; keep the write clock separately.
+            reported_at = actual_day if trade_date is not None else recorded_at
+            history = list(pos.get("trade_history") or [])
             if not confirm_duplicate:
-                for existing in reversed(list(pos.get("trade_history") or [])):
-                    if str(existing.get("reported_at") or "")[:10] != reported_at[:10]:
+                for existing in reversed(history):
+                    if str(existing.get("reported_at") or "")[:10] != actual_day:
                         continue
                     existing_bucket = str(existing.get("bucket") or "auto").strip().lower()
                     same_bucket = (
@@ -313,24 +344,51 @@ class AppState:
                 "fee": round(fee, 2),
                 "note": note,
                 "reported_at": reported_at,
+                "recorded_at": recorded_at,
             }
             if normalized_bucket != "auto":
                 report["bucket"] = normalized_bucket
+            matched_batches = []
+            if buyback_sell_ids is not None and (
+                not isinstance(buyback_sell_ids, list) or not buyback_sell_ids
+                or any(not isinstance(item, str) or not item for item in buyback_sell_ids)
+                or len(set(buyback_sell_ids)) != len(buyback_sell_ids)
+                or side != "buy" or normalized_bucket != "core"
+            ):
+                raise ValueError("指定回补批次须为核心仓买入，卖出ID不能为空或重复")
             if side == "buy":
                 report["stop_loss"] = float(stop_loss) if stop_loss is not None else stop_price(pos)
                 # Pin fills at an agreed buyback price to their sale(s). Persist the
                 # IDs so changing a watch later cannot re-pair historical fills.
                 rule = pos.get("reverse_t") or {}
                 if rule.get("enabled") and normalized_bucket != "tactical":
-                    before_buy = replay_position(pos, as_of=reported_at[:10], strict=True)
+                    before_buy = replay_position(pos, as_of=actual_day, strict=True)
                     matched_ids = [
                         row["sell_trade_id"] for row in pending_buyback_layers(rule, before_buy)
                         if abs(row["profit_buyback"] - float(price)) < 0.0001
                     ]
-                    if matched_ids:
-                        report["buyback_sell_ids"] = matched_ids
+                    batches = before_buy["pending_core_buyback_batches"]
+                    if buyback_sell_ids is not None:
+                        selected = [row for row in batches if row["sell_trade_id"] in buyback_sell_ids]
+                        if len(selected) != len(buyback_sell_ids) or sum(row["lots"] for row in selected) < lots:
+                            raise ValueError("指定卖出批次当天不存在、已补完或手数不足")
+                        matched_ids = buyback_sell_ids
+                    auto_tactical = normalized_bucket == "auto" and any(word in (note or "") for word in ("T仓", "机动"))
+                    if not auto_tactical:
+                        batches = sorted(batches, key=lambda row: row["sell_trade_id"] not in matched_ids)
+                        remaining = lots
+                        for row in batches:
+                            if remaining <= 0:
+                                break
+                            taken = min(remaining, row["lots"])
+                            matched_batches.append({**row, "lots": taken})
+                            remaining -= taken
+                        if matched_batches:
+                            report["buyback_sell_ids"] = [row["sell_trade_id"] for row in matched_batches]
+                elif buyback_sell_ids is not None:
+                    raise ValueError("当前没有启用反T回补规则")
             if side == "sell":
-                before_sale = replay_position(pos, as_of=reported_at[:10], strict=True)
+                before_sale = replay_position(pos, as_of=actual_day, strict=True)
                 bucket_lots = (
                     int(before_sale.get("total_lots", 0) or 0)
                     if normalized_bucket == "auto" else
@@ -340,7 +398,7 @@ class AppState:
                     # Selling an entire selected position is a completed exit,
                     # not a reverse-T layer that the user must buy back later.
                     report["position_exit"] = True
-                if pos.get("stop_loss_exempt") is not True and stop_latched(
+                if actual_day == today and pos.get("stop_loss_exempt") is not True and stop_latched(
                     pos, (load_runtime_state().get("stop_loss_breaches") or {}).get(code)
                 ):
                     # Selling only the unlocked part is still a risk exit, not
@@ -348,22 +406,28 @@ class AppState:
                     report["position_exit"] = True
             # Keep an append-only record so next-day guidance can use today's
             # actual executions instead of inferring them from current totals.
-            candidate = deepcopy(pos)
-            candidate_history = list(candidate.get("trade_history") or [])
-            candidate_history.append(report)
-            candidate["trade_history"] = candidate_history
-            ledger = replay_position(candidate, as_of=reported_at[:10], strict=True)
+            index = next((i for i, row in enumerate(history) if str(row.get("reported_at") or "")[:10] > actual_day), len(history))
+            if any(str(row.get("reported_at") or "")[:10] <= actual_day for row in history[index:]):
+                raise ValueError("现有成交流水的日期顺序不一致，请先核对再补录")
+            history.insert(index, report)
+            pos["trade_history"] = history
+            ledger = replay_position(pos, as_of=today, strict=True)
 
-            pos["trade_history"] = candidate["trade_history"]
             if stop_loss is not None:
                 pos["stop_loss"] = float(stop_loss)
                 pos["stop_loss_note"] = "本轮买入时明确录入的强制止损价，不因下跌或加仓自动放宽"
-            pos["last_report"] = report
+            pos["last_report"] = history[-1]
             apply_ledger_summary(pos, ledger)
-            self.config["trade_plan"] = trade_plan
-            save_config(self.config)
             warning = entry_stop_error(pos, float(price)) if side == "buy" else None
-            return {**pos, "ledger": ledger, "risk_warning": warning}
+            if not preview:
+                updated = deepcopy(self.config)
+                updated.setdefault("trade_plan", {}).setdefault("positions", {})[position_key] = pos
+                save_config(updated)
+                # Preserve references used by the account's running monitors.
+                stored = self.config.setdefault("trade_plan", {}).setdefault("positions", {}).setdefault(position_key, {})
+                stored.update(pos)
+            return {**pos, "ledger": ledger, "risk_warning": warning, "recorded_trade": report,
+                    "matched_buybacks": matched_batches, "revision": revision}
 
     def correct_trade(
         self,

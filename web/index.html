@@ -116,6 +116,12 @@
         <h2>确定性交易计划</h2>
         <p class="hint">只使用正式日线、真实成交和资金风控生成；大模型不能修改动作、手数、价位与T+1结果。</p>
         <div id="decision-plan"><p class="muted">切换到已配置持仓的标的后加载。</p></div>
+        <details style="margin-top:12px">
+          <summary>近期公司公告（只读）</summary>
+          <p class="hint">按当前自选标的，从巨潮资讯查询近14天的正式公告；报告不参与买卖信号。</p>
+          <button id="load-announcements" type="button" class="secondary">查询当前标的公告</button>
+          <div id="announcements" class="muted"></div>
+        </details>
       </section>
 
       <section class="card">
@@ -142,7 +148,7 @@
 
       <section class="card">
         <h2>仓位录入</h2>
-        <p class="hint">把今天实际买入/卖出的价格和手数录进去，后台会保存到配置里，次日 T+1 操作指引会按最新仓位计算可买/可卖手数。</p>
+        <p class="hint">只录入已成交的买卖，补录时请选择实际成交日期。先预览持仓、可卖手数和反T配对，再确认入账。</p>
         <div class="form-row trade-form">
           <input id="trade-code" placeholder="股票代码，例如 002179" />
           <select id="trade-side">
@@ -156,9 +162,12 @@
           </select>
           <input id="trade-lots" type="number" min="1" step="1" placeholder="手数" />
           <input id="trade-price" type="number" min="0" step="0.01" placeholder="成交价" />
+          <label>成交日期 <input id="trade-date" type="date" /></label>
           <input id="trade-stop-loss" type="number" min="0.01" step="0.01" placeholder="买入止损价（已明确豁免才不填）" title="已有持仓留空沿用原止损，不得补仓下移；新观察仓须明确止损" />
           <input id="trade-note" placeholder="备注，可选" />
-          <button id="trade-submit" class="star" data-write-action disabled>提交仓位</button>
+          <button id="trade-load-buybacks" class="secondary" type="button">加载待补批次</button>
+          <select id="trade-buyback" title="仅用于核心仓买入"><option value="">自动匹配回补批次</option></select>
+          <button id="trade-submit" class="star" data-write-action disabled>预览成交</button>
         </div>
         <p id="trade-status" class="hint" style="margin: 10px 0 0"></p>
         <details style="margin-top:14px">
@@ -232,6 +241,6 @@
       </section>
     </main>
     <script src="/static/accounts.js?v=20261203login"></script>
-    <script src="/static/app.js?v=20261203login"></script>
+    <script src="/static/app.js?v=20261210tradepreview"></script>
   </body>
 </html>

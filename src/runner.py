@@ -12,7 +12,7 @@ from .candidate_digest import build_candidate_digest, format_candidate_digest
 from .data_provider import daily_close_confirmed
 from .shared_market import fetch_realtime_quotes, safe_fetch_kline
 from .account_context import OWNER, account_scope, current_account_id
-from .decision_engine import build_decision_plan, format_decision_plan
+from .decision_engine import build_decision_plan, format_decision_plan, format_wechat_plan
 from .kdj import calculate_kdj
 from .kdj_policy import kdj_alerts_enabled
 from .logger import app_logger
@@ -40,7 +40,7 @@ from .trading_calendar import is_session_date, next_session
 
 # 可选：LLM生成交易建议
 try:
-    from .llm_advisor import generate_candidate_price_advice, generate_trading_advice, health_check
+    from .llm_advisor import generate_candidate_price_advice, generate_trading_advice, health_check, provider_label
     LLM_AVAILABLE = True
 except ImportError:
     LLM_AVAILABLE = False
@@ -872,38 +872,26 @@ def _position_for_code(positions: dict, code: str) -> dict:
     return positions.get(position_key, {}) or {}
 
 
-def _has_position_for_code(positions: dict, code: str) -> bool:
-    return any(str(key) == str(code) for key in positions)
-
-
 def _symbols_for_next_day_plan(config: dict, day: str) -> list[dict[str, str]]:
-    """Include every real holding even when it is absent from the UI watchlist."""
-    positions = ((config.get("trade_plan") or {}).get("positions") or {})
-    result = [
-        {"code": str(symbol["code"]), "name": str(symbol.get("name") or symbol["code"])}
-        for symbol in state.symbols
-        if _has_position_for_code(positions, str(symbol["code"]))
-    ]
-    included = {symbol["code"] for symbol in result}
+    """Use only actual closing holdings in this account, not watch rules or orders."""
+    positions = {str(code): position for code, position in
+                 ((config.get("trade_plan") or {}).get("positions") or {}).items()}
+    names = {str(symbol["code"]): symbol.get("name") for symbol in state.symbols}
     price_alerts = config.get("price_alerts") or {}
-
-    for raw_code, position in positions.items():
-        code = str(raw_code)
-        if code in included:
+    result = []
+    # Preserve watchlist order, then include held stocks removed from the UI.
+    for code in dict.fromkeys((*names, *positions)):
+        if code not in positions:
             continue
         try:
-            ledger = replay_position(position, as_of=day)
+            ledger = replay_position(positions[code], as_of=day, strict=True)
         except Exception as exc:
             app_logger.warning("next-day plan position replay failed: symbol=%s error=%s", code, exc)
             continue
-        if (
-            int(ledger.get("total_lots", 0) or 0) <= 0
-            and int(ledger.get("pending_core_buyback_lots", 0) or 0) <= 0
-        ):
+        if ledger["total_lots"] <= 0:
             continue
         alert_rule = _position_for_code(price_alerts, code)
-        result.append({"code": code, "name": str(alert_rule.get("name") or code)})
-        included.add(code)
+        result.append({"code": code, "name": str(names.get(code) or alert_rule.get("name") or code)})
 
     return result
 
@@ -1129,7 +1117,7 @@ def _maybe_send_reverse_t_alert(
     state.add_alert(alert)
 
 
-def _refresh_formal_daily_for_plan(today_str: str) -> bool:
+def _refresh_formal_daily_for_plan(today_str: str, *, symbols: Optional[list[dict[str, str]]] = None) -> bool:
     """Refresh positioned symbols and require today's completed daily bar.
 
     A post-close next-day plan must never be generated from the previous
@@ -1141,7 +1129,8 @@ def _refresh_formal_daily_for_plan(today_str: str) -> bool:
     positions = ((config.get("trade_plan") or {}).get("positions") or {})
     all_ready = True
 
-    for symbol in _symbols_for_next_day_plan(config, today_str):
+    plan_symbols = _symbols_for_next_day_plan(config, today_str) if symbols is None else symbols
+    for symbol in plan_symbols:
         code = symbol["code"]
 
         data = safe_fetch_kline(code, "1d")
@@ -1198,7 +1187,8 @@ def _refresh_formal_daily_for_plan(today_str: str) -> bool:
     return all_ready
 
 
-def _deliver_persisted(task_name: str, day: str, subject: str, content: str, config: dict) -> bool:
+def _deliver_persisted(task_name: str, day: str, subject: str, content: str, config: dict,
+                       *, channel_content: Optional[dict[str, str]] = None) -> bool:
     """Deliver each configured channel at most once across process restarts."""
     from .notifier import send_email, send_pushplus
 
@@ -1211,7 +1201,7 @@ def _deliver_persisted(task_name: str, day: str, subject: str, content: str, con
         if sender is None:
             mark_task_channel(task_name, day, channel, False, detail="unsupported channel")
             continue
-        ok = bool(sender(config, subject, content))
+        ok = bool(sender(config, subject, (channel_content or {}).get(channel, content)))
         mark_task_channel(task_name, day, channel, ok, detail=None if ok else "send failed")
     return task_complete(task_name, day, channels)
 
@@ -1534,12 +1524,14 @@ def _send_next_day_plan() -> None:
         return
 
     config = state.config
-    trade_plan_config = config.get("trade_plan", {})
+    symbols = _symbols_for_next_day_plan(config, today_str)
+    if not symbols:
+        return  # No account holdings: no candle refresh, model review or empty push.
     use_llm = config.get("use_llm_advice", False)
     # 交易日收盘计划必须基于当天正式日线。数据源尚未更新时不发送，
     # 保持任务未完成，让监控循环继续重试，绝不回退到上一交易日。
     if daily_close_confirmed() and is_session_date(today_str, config):
-        if not _refresh_formal_daily_for_plan(today_str):
+        if not _refresh_formal_daily_for_plan(today_str, symbols=symbols):
             return
 
     applicable_date = next_session(today_str, config) or "下一交易日"
@@ -1550,10 +1542,11 @@ def _send_next_day_plan() -> None:
         f"适用交易日：{applicable_date}",
         "",
     ]
+    short_lines = lines.copy()
     review_jobs: list[tuple[dict, dict]] = []
 
     has_data = False
-    for symbol in _symbols_for_next_day_plan(config, today_str):
+    for symbol in symbols:
 
         code = symbol["code"]
         name = symbol.get("name") or code
@@ -1563,8 +1556,12 @@ def _send_next_day_plan() -> None:
         )
         if deterministic_plan is None:
             lines.append(f"{name}({code})：正式日线或交易账本尚未就绪，不生成操作计划。")
+            short_lines.extend([lines[-1], ""])
             lines.append("")
             has_data = True
+            continue
+        # A newly confirmed closing fill may have cleared the stock during the refresh.
+        if deterministic_plan["facts"]["ledger"]["total_lots"] <= 0:
             continue
 
         if daily_close_confirmed() and is_session_date(today_str, config):
@@ -1579,15 +1576,17 @@ def _send_next_day_plan() -> None:
 
         # 确定性计划永远是主计划；LLM只能在其后做只读复核。
         lines.append(format_decision_plan(deterministic_plan))
+        short_lines.extend([format_wechat_plan(deterministic_plan), ""])
         review_jobs.append((symbol, deterministic_plan))
         has_data = True
         lines.append("")
 
     if not has_data:
-        lines.append("（无已配置交易计划的有效日线数据）")
+        return
 
     lines.append(format_observation_discipline(config))
     lines.append("说明：确定性计划为唯一主计划，只做提醒、不自动下单；模型复核不能修改动作、手数、价位和T+1。")
+    short_lines.append("只提醒、不自动下单。成交以券商确认并入账为准，完整规则见网页。")
 
     content = "\n".join(lines)
     subject = f"次日T+1操作指引 {today_str}"
@@ -1597,7 +1596,8 @@ def _send_next_day_plan() -> None:
         if current_account_id() == OWNER:
             _next_day_plan_sent_date = today_str
     else:
-        completed = _deliver_persisted("next_day_plan", today_str, subject, content, config)
+        completed = _deliver_persisted("next_day_plan", today_str, subject, content, config,
+                                      channel_content={"pushplus": "\n".join(short_lines)})
         if not completed:
             app_logger.warning("deterministic next day plan remains pending for %s", today_str)
             return
@@ -1617,10 +1617,10 @@ def _send_next_day_plan() -> None:
         if not review:
             app_logger.warning("LLM review unavailable for %s; deterministic plan already sent", symbol["code"])
             continue
-        provider_label = "Codex" if review["provider"] == "codex_cli" else "Axera备用"
+        label = provider_label(review["provider"])
         review_lines.extend([
             f"{symbol.get('name') or symbol['code']}({symbol['code']})",
-            f"复核来源：{provider_label}",
+            f"复核来源：{label}",
             review["text"],
             "",
         ])
@@ -1743,14 +1743,15 @@ def _llm_health_check() -> None:
         detail = f"provider={result['provider']}"
         if result["fallback_used"]:
             from .notifier import send_pushplus
+            label = provider_label(result["provider"])
             content = f"""LLM主通道降级，备用通道可用
 时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
-Codex错误：{result.get('primary_error') or '未知'}
-当前可用：Axera备用通道
+主通道错误：{result.get('primary_error') or '未知'}
+当前可用：{label}
 延迟：{result['latency_ms']}ms
 
-确定性交易计划不受影响；模型复核将自动使用Axera，并在消息中标明来源。"""
-            send_pushplus(config, "LLM已切换Axera备用通道", content)
+确定性交易计划不受影响；模型复核将标明来源。"""
+            send_pushplus(config, f"LLM已切换{label}", content)
             detail += f" primary_error={result.get('primary_error')}"
         mark_task_channel("llm_health", datetime.now().strftime("%Y-%m-%d"), "check", True, detail=detail)
     else:

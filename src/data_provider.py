@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from datetime import datetime, timedelta
+from math import isfinite
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -128,6 +130,41 @@ def fetch_realtime_quotes(symbols: Iterable[str]) -> dict[str, dict[str, object]
             "source": "tencent_realtime",
         }
     return quotes
+
+
+def fetch_sina_realtime_quotes(symbols: Iterable[str]) -> dict[str, dict[str, object]]:
+    """Independent quote snapshot; use the exchange stamp, not request time."""
+    wanted = {_sina_symbol(str(code)): str(code) for code in symbols if re.fullmatch(r"\d{6}", str(code))}
+    wanted = {key: code for key, code in wanted.items() if key.startswith(("sh", "sz"))}
+    if not wanted:
+        return {}
+    with requests.Session() as session:
+        session.trust_env = False
+        response = session.get(
+            "https://hq.sinajs.cn/list=" + ",".join(wanted),
+            headers={"User-Agent": "Mozilla/5.0", "Referer": "https://finance.sina.com.cn/"},
+            timeout=(2, 4), allow_redirects=False,
+        )
+        if response.status_code != 200:
+            raise ValueError("新浪实时报价不可用")
+    result: dict[str, dict[str, object]] = {}
+    for line in response.content.decode("gb18030", errors="replace").splitlines():
+        match = re.fullmatch(r'\s*var hq_str_((?:sh|sz)\d{6})="([^\"]*)";?\s*', line)
+        if not match or match[1] not in wanted:
+            continue
+        row = match[2].split(",")
+        try:
+            previous, price, high, low = [float(row[i]) for i in (2, 3, 4, 5)]
+            if not all(isfinite(v) and v > 0 for v in (price, previous, high, low)) or not low <= price <= high:
+                continue
+            stamp = datetime.strptime(f"{row[30]} {row[31]}", "%Y-%m-%d %H:%M:%S")
+        except (IndexError, ValueError):
+            continue
+        code = wanted[match[1]]
+        result[code] = {"symbol": code, "name": row[0] or code, "price": price, "previous_close": previous,
+                        "timestamp": stamp.strftime("%Y%m%d%H%M%S"), "change_ratio": price / previous - 1,
+                        "high": high, "low": low, "source": "sina_realtime"}
+    return result
 
 
 def _fetch_sina_minute(symbol: str, period: str) -> pd.DataFrame:

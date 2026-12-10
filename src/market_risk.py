@@ -5,7 +5,7 @@ from datetime import datetime, time, timedelta
 from math import isfinite
 from typing import Any
 
-from .data_provider import fetch_realtime_quotes
+from .shared_market import fetch_realtime_quotes
 from .runtime_state import load_runtime_state, save_market_risk
 
 

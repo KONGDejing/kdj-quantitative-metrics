@@ -15,7 +15,7 @@ from typing import Optional
 from .config import WEB_DIR
 from .runner import monitor_loop, run_once
 from .live_quotes import quote_loop
-from .state import DuplicateTradeError, state
+from .state import DuplicateTradeError, TradePreviewChanged, state
 from .account_context import OWNER, account_scope
 from .accounts import multi_account_enabled
 
@@ -145,6 +145,14 @@ def trade_ledger(symbol: Optional[str] = Query(None), as_of: Optional[str] = Que
         return {"ledgers": state.trade_ledgers(symbol, as_of=as_of)}
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/api/announcements")
+def announcements(symbol: str = Query(..., pattern=r"^\d{6}$")):
+    if not any(str(row["code"]) == symbol for row in state.symbols):
+        raise HTTPException(status_code=404, detail="请先将股票加入本账号自选")
+    from .announcements import fetch_recent_announcements
+    return fetch_recent_announcements(symbol)
 
 
 @app.get("/api/decision-plan")
@@ -384,6 +392,16 @@ def backtest(response: Response, symbol: str = Query(...),
 @app.post("/api/trade-report")
 def trade_report(payload: dict):
     """记录人工买卖结果，用于次日 T+1 操作指引计算可买/可卖仓位。"""
+    return _record_trade(payload, preview=False)
+
+
+@app.post("/api/trade-report/preview")
+def preview_trade_report(payload: dict):
+    """Run the same ledger checks without saving a fill or sending any alert."""
+    return _record_trade(payload, preview=True)
+
+
+def _record_trade(payload: dict, *, preview: bool):
     code = str(payload.get("code", "")).strip()
     side = str(payload.get("side", "")).strip()
     raw_lots = payload.get("lots", 0)
@@ -395,8 +413,10 @@ def trade_report(payload: dict):
         raise HTTPException(status_code=400, detail="手数必须为正整数")
     price = payload.get("price")
     note = payload.get("note")
+    if note is not None and not isinstance(note, str):
+        raise HTTPException(status_code=400, detail="备注必须是文本")
     bucket = str(payload.get("bucket", "auto"))
-    confirm_duplicate = bool(payload.get("confirm_duplicate", False))
+    confirm_duplicate = payload.get("confirm_duplicate") is True
     if not re.fullmatch(r"\d{6}", code):
         raise HTTPException(status_code=400, detail="股票代码须为6位数字")
     try:
@@ -412,8 +432,14 @@ def trade_report(payload: dict):
             code, side, lots, price=price, note=note, bucket=bucket,
             confirm_duplicate=confirm_duplicate,
             stop_loss=payload.get("stop_loss"),
+            trade_date=payload.get("trade_date"),
+            buyback_sell_ids=payload.get("buyback_sell_ids"),
+            preview=preview,
+            expected_revision=None if preview else payload.get("expected_revision"),
         )
-        return {"ok": True, "position": result}
+        return {"ok": True, "preview": preview, "position": result}
+    except TradePreviewChanged as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except DuplicateTradeError as exc:
         existing = exc.existing_trade
         raise HTTPException(status_code=409, detail={

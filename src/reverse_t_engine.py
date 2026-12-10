@@ -494,7 +494,7 @@ def build_reverse_t_plan(
             apply_sell_decision()
         else:
             daily_cycle_note = (
-                f"今日已完成{cycles_today}轮反T，达到每日{max_daily_cycles}轮上限；"
+                f"今日已占用{cycles_today}轮反T额度，达到每日{max_daily_cycles}轮上限；"
                 if cycles_today >= max_daily_cycles else ""
             )
             plan["decision"] = {

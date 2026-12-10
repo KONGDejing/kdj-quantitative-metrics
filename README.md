@@ -179,6 +179,8 @@ export KDJ_PUSHPLUS_TOKENS=tokenA,tokenB
 
 可选模型复核通过 `use_llm_advice: true` 开启。默认顺序是本机 `codex exec` 主通道、Axera 备用通道：Codex 复用服务器已有的 ChatGPT 登录态，服务器需要代理时在本地 `config.yaml` 的 `llm.codex.https_proxy` 填写代理地址；Axera 继续读取现有 `settings.json_axera_k3` 或 `ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_BASE_URL`、`ANTHROPIC_MODEL`。Codex 执行失败、超时或未返回合法结构化结果时才会尝试 Axera。两者的输出都必须通过固定字段校验，模型只复核风险，不能改变确定性主计划。
 
+如已在**服务器本机**另行运行 Ollama，可显式在 `llm.provider_order` 中加入 `ollama`，并设置 `llm.ollama.model`（例如 `qwen3.5:4b`），默认连接 `http://127.0.0.1:11434`。只允许回环地址，不经代理、不跟随重定向。Ollama 只参与结构化风险复核和健康检查，不参与候选价格生成；未配置时仍保持原有两通道。安装或拉取模型不是运行本系统的前提。
+
 `.env`、`config.yaml`、`best_params.json`、`cache/`、`logs/`、`runtime/` 都是本地私有数据或运行产物，不应提交到 Git。
 
 ## 核心运行链路
@@ -204,6 +206,8 @@ export KDJ_PUSHPLUS_TOKENS=tokenA,tokenB
 
 注意：当前阈值即时提醒只针对 `1d_est`；它是盘中估算，不等于正式日线收盘信号。次日计划和每日盈亏从 15:15 起尝试，只有所有持仓标的都取得当天正式日线才发送；数据未就绪时持续重试，绝不使用上一交易日日线。每日盈亏按上一交易日收盘到当日正式收盘计算，包含当日成交差价和已记录手续费，未成交挂单不计入。新成交费用暂按单笔成交额≤1.67万元时每手5元、高于1.67万元时成交金额×万分之三估算；历史成交已明确记录的 `fee` 不重算，券商交割单其他税费尚未自动补记。正式交易仍应以收盘确认数据、真实持仓和交易规则为准。
 
+盘中报价优先使用腾讯；腾讯失败或部分标的报价不新鲜时，只向新浪询问缺失标的，并按同一交易日期和时间规则校验。页面标出实际采用的来源；两源都不合格时不给到价信号。微信的次日指引使用简报，明确区分已入账成交、有效委托、回补参考和只到价观察；邮件保留详细指引。次日指引及其模型复核只计算本账号收盘仍持有的标的，无持仓时不发送；自选、未成交委托和仅待回补不构成持仓，当日清仓仍可出现在当日盈亏中。网页的近期公告按当前自选股读取巨潮资讯的公告标题、日期和原文链接，取不到时明示未核验，不作为交易信号。
+
 候选买价日报仅在 A 股交易日收盘后发送微信，候选范围和长期说明读取独立的 [候选股票清单](CANDIDATE_LIMIT_PRICES.md)，不改 `symbols`、`price_alerts` 或成交流水。系统不向模型提供昨日建议价；每天用当天正式行情、含跳空的真实ATR、近期结构及市场风险状态重新计算参考买价，到0.01元但不强求末位非零，给出当日依据。Codex失败才使用Axera备用。所有价格均为观察参考，模型的优先候选也必须等待下一交易日实时确认；持仓股暂停新增，表格每行标明执行状态。候选表不自动加入盘中监控。任意一只缺当天正式日线或模型全部失败时不发旧价；模型未读取新闻，不得声称已排除事件风险。
 
 ## API
@@ -217,6 +221,8 @@ export KDJ_PUSHPLUS_TOKENS=tokenA,tokenB
 | POST | `/api/current-symbol` | 切换图表标的 |
 | POST | `/api/run-once` | 手动拉取一轮 |
 | POST | `/api/trade-report` | 录入人工成交 |
+| POST | `/api/trade-report/preview` | 预演成交后持仓、T+1、回补配对，不写账本 |
+| GET | `/api/announcements?symbol=002179` | 当前账号自选股近14天公司公告（只读） |
 | GET/POST | `/api/trades`、`/api/trade-corrections` | 查询成交ID；校验后替换/删除错误成交 |
 | GET | `/api/trade-ledger?symbol=002179&as_of=YYYY-MM-DD` | 查询逐笔重放后的持仓、成本和 T+1 状态 |
 | GET | `/api/decision-plan?symbol=002179` | 查询正式日线驱动的确定性结构化交易计划 |
@@ -232,6 +238,10 @@ export KDJ_PUSHPLUS_TOKENS=tokenA,tokenB
 写接口支持两种模式。`web.require_write_token: true`适合公网或多人网络，所有持久化写操作必须携带`X-API-Key`，页面会校验浏览器保存的令牌；令牌可通过`./scripts/show-write-token.sh`获取。`web.require_write_token: false`适合可信内网单人使用，页面可直接添加/删除股票、录入和纠正成交。页面切换股票始终无需令牌。关闭令牌保护意味着同一网络内能访问页面的人也可以修改数据，请只在可信网络使用。
 
 成交录入带同日语义去重：同一股票、方向、手数、价格和仓位类别已存在时，默认返回冲突且不写入；页面只有在用户明确确认“这是另一笔独立成交”后才允许再次保存。提交期间按钮会禁用，避免双击重复。
+
+页面的成交日期可用于补录过去实际成交；成交日和录入时间分开，日期不晚于今天且不能早于开仓账本。预览会重放至当前日期、检查历史 T+1，并显示匹配的卖出批次；确认时用预览版本防止别处更新账本后覆盖。API 可用 `trade_date` 指定实际成交日，或对核心仓回补用 `buyback_sell_ids` 指定原卖出批次。未成交委托不能录成成交。报表以账本为准，不会自行猜测券商漏录。
+
+成交预检、数据源诊断、公告溯源和短报告设计参考了 [daily_stock_analysis](https://github.com/ZhuLinsen/daily_stock_analysis)；未引入外部项目运行时。
 
 ## 项目结构
 

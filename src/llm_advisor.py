@@ -1,4 +1,4 @@
-"""LLM read-only review with Codex primary and Axera fallback."""
+"""Validated model output; optional loopback Ollama for read-only review."""
 from __future__ import annotations
 
 import json
@@ -10,6 +10,7 @@ import time
 from math import isfinite
 from pathlib import Path
 from typing import Any, Callable, Optional
+from urllib.parse import urlsplit
 
 import requests
 
@@ -96,9 +97,59 @@ def _get_api_config() -> tuple[str, str, str]:
 
 def _provider_order(advisor_config: Optional[dict[str, Any]]) -> list[str]:
     configured = (advisor_config or {}).get("provider_order", ["codex_cli", "axera"])
-    supported = {"codex_cli", "axera"}
+    supported = {"codex_cli", "axera", "ollama"}
     result = [str(provider) for provider in configured if str(provider) in supported]
     return result or ["codex_cli", "axera"]
+
+
+def provider_label(provider: str) -> str:
+    return {"codex_cli": "Codex", "axera": "Axera备用", "ollama": "Ollama本地"}.get(provider, "未知模型通道")
+
+
+def _run_ollama(prompt: str, advisor_config: Optional[dict[str, Any]], *, health: bool = False) -> dict[str, Any]:
+    """Only permit an explicitly configured on-machine service, never its cloud endpoint."""
+    started = time.monotonic()
+    error = "not_configured"
+    config = (advisor_config or {}).get("ollama") or {}
+    model = str(config.get("model") or "").strip()
+    if model and not model.lower().endswith(":cloud"):
+        try:
+            url = urlsplit(str(config.get("base_url") or "http://127.0.0.1:11434"))
+            if (url.scheme != "http" or url.hostname not in {"127.0.0.1", "::1", "localhost"}
+                    or url.username or url.password or url.query or url.fragment or url.path not in {"", "/"}):
+                raise ValueError("loopback required")
+            timeout = min(120, max(1, int(config.get("health_timeout_seconds" if health else "timeout_seconds", 10 if health else 45))))
+            with requests.Session() as session:
+                session.trust_env = False
+                response = session.post(f"http://{url.netloc}/api/chat", json={
+                    "model": model, "messages": [{"role": "user", "content": prompt}],
+                    "stream": False, "format": REVIEW_SCHEMA, "think": False,
+                    "options": {"temperature": 0, "num_predict": 700,
+                                "num_ctx": min(32768, max(2048, int(config.get("context_tokens", 8192))))},
+                }, timeout=(2, timeout), allow_redirects=False)
+                if response.status_code != 200:
+                    error = f"http_{response.status_code}"
+                else:
+                    data = response.json()
+                    review = _parse_review(data.get("message", {}).get("content")) if data.get("done") is True else None
+                    if review:
+                        return {"ok": True, "provider": "ollama", "review": review,
+                                "latency_ms": int((time.monotonic() - started) * 1000), "error": None}
+                    error = "invalid_review"
+        except requests.RequestException as exc:
+            error = type(exc).__name__
+        except (ValueError, TypeError, AttributeError):
+            error = "invalid_local_configuration_or_response"
+    return {"ok": False, "provider": "ollama", "review": None,
+            "latency_ms": int((time.monotonic() - started) * 1000), "error": error}
+
+
+def _run_review_provider(provider: str, prompt: str, config: Optional[dict[str, Any]], *, health: bool = False):
+    if provider == "ollama":
+        return _run_ollama(prompt, config, health=health)
+    if provider == "codex_cli":
+        return _run_codex(prompt, config, health=True) if health else _run_codex(prompt, config)
+    return _run_axera(prompt, health=True) if health else _run_axera(prompt)
 
 
 def _validate_review(value: Any) -> Optional[dict[str, Any]]:
@@ -332,13 +383,14 @@ def generate_trading_advice(
         trade_history, deterministic_plan,
     )
     errors: list[str] = []
-    for provider in _provider_order(advisor_config):
-        result = _run_codex(prompt, advisor_config) if provider == "codex_cli" else _run_axera(prompt)
+    order = _provider_order(advisor_config)
+    for index, provider in enumerate(order):
+        result = _run_review_provider(provider, prompt, advisor_config)
         if result["ok"]:
             return {
                 "text": _format_review(result["review"]),
                 "provider": result["provider"],
-                "fallback_used": provider != _provider_order(advisor_config)[0],
+                "fallback_used": index > 0,
                 "latency_ms": result["latency_ms"],
             }
         errors.append(f"{provider}={result['error']}")
@@ -459,7 +511,8 @@ def generate_candidate_price_advice(
         return None
     prompt = _build_candidate_prompt(day, inputs)
     validator = lambda value: _validate_candidate_advice(value, inputs)
-    order = _provider_order(advisor_config)
+    # Small local models may explain the rules, but do not assign candidate prices.
+    order = [provider for provider in _provider_order(advisor_config) if provider != "ollama"]
     errors: list[str] = []
     for index, provider in enumerate(order):
         result = (
@@ -493,7 +546,7 @@ consistency_check填写“健康检查通过”，main_risks填写“无”，ex
     total_started = time.monotonic()
     order = _provider_order(advisor_config)
     for index, provider in enumerate(order):
-        result = _run_codex(prompt, advisor_config, health=True) if provider == "codex_cli" else _run_axera(prompt, health=True)
+        result = _run_review_provider(provider, prompt, advisor_config, health=True)
         if result["ok"]:
             return {
                 "ok": True,

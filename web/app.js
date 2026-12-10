@@ -165,6 +165,7 @@ function liveQuoteHtml(quote) {
   if (!quote || quote.price == null) return '<div class="kdj-live-quote muted">现价：等待实时报价</div>';
   const change = intradayChangeText({ close: quote.price, change_ratio: quote.change_ratio, previous_close: quote.previous_close });
   const label = quote.stale ? "参考价" : "现价";
+  const source = { tencent_realtime: "腾讯", sina_realtime: "新浪备用" }[quote.source] || "来源未知";
   const rangePrice = value => Number.isFinite(value) && value > 0 ? value.toFixed(2) : "—";
   return `<div class="kdj-live-quote">
     <span class="quote-prices">
@@ -172,7 +173,7 @@ function liveQuoteHtml(quote) {
       <span class="quote-range"><span>最高 ${rangePrice(quote.high)}</span><span>最低 ${rangePrice(quote.low)}</span></span>
       ${change}
     </span>
-    <small class="${quote.stale ? "high" : "muted"}">${quote.status_label} · 行情 ${quote.quote_time || "未知"}</small>
+    <small class="${quote.stale ? "high" : "muted"}">${quote.status_label} · ${source} · 行情 ${quote.quote_time || "未知"}</small>
   </div>`;
 }
 
@@ -675,6 +676,26 @@ function renderTradeStatus(message, isError = false) {
   el.style.color = isError ? "var(--up)" : "var(--ink-3)";
 }
 
+async function loadTradeBuybacks() {
+  const code = document.getElementById("trade-code").value.trim();
+  const day = document.getElementById("trade-date").value;
+  const select = document.getElementById("trade-buyback");
+  select.replaceChildren(new Option("自动匹配回补批次", ""));
+  if (!/^\d{6}$/.test(code) || !day) {
+    renderTradeStatus("请先填写股票代码和成交日期", true);
+    return;
+  }
+  try {
+    const data = await requestJson(`/api/trade-ledger?symbol=${encodeURIComponent(code)}&as_of=${encodeURIComponent(day)}`);
+    for (const row of data.ledgers?.[code]?.pending_core_buyback_batches || []) {
+      if (row.sell_trade_id) select.add(new Option(`${row.sell_date} 卖出 ${Number(row.sell_price).toFixed(2)} 元，余 ${row.lots} 手`, row.sell_trade_id));
+    }
+    renderTradeStatus("可选择对应的卖出批次，留空按账本规则匹配。");
+  } catch (err) {
+    renderTradeStatus(`加载批次失败：${err.message}`, true);
+  }
+}
+
 async function submitTradeReport() {
   const code = document.getElementById("trade-code").value.trim();
   const side = document.getElementById("trade-side").value;
@@ -683,6 +704,8 @@ async function submitTradeReport() {
   const price = document.getElementById("trade-price").value;
   const stopLoss = document.getElementById("trade-stop-loss").value;
   const note = document.getElementById("trade-note").value.trim();
+  const tradeDate = document.getElementById("trade-date").value;
+  const buybackId = document.getElementById("trade-buyback").value;
   const submitButton = document.getElementById("trade-submit");
 
   if (!requireWriteAccess(document.getElementById("trade-status"))) return;
@@ -691,7 +714,7 @@ async function submitTradeReport() {
     renderTradeStatus("请输入股票代码", true);
     return;
   }
-  if (!Number.isFinite(lots) || lots <= 0) {
+  if (!Number.isInteger(lots) || lots <= 0) {
     renderTradeStatus("请输入有效手数", true);
     return;
   }
@@ -699,8 +722,16 @@ async function submitTradeReport() {
     renderTradeStatus("成交价是账本必填项，请输入有效成交价", true);
     return;
   }
+  if (!tradeDate) {
+    renderTradeStatus("请选择实际成交日期", true);
+    return;
+  }
+  if (buybackId && (side !== "buy" || bucket !== "core")) {
+    renderTradeStatus("手工指定回补批次时请选择买入核心仓", true);
+    return;
+  }
 
-  renderTradeStatus("正在提交仓位记录...");
+  renderTradeStatus("正在预览成交…");
   submitButton.disabled = true;
   try {
     const payload = {
@@ -710,26 +741,44 @@ async function submitTradeReport() {
       lots,
       price: price ? Number(price) : null,
       note: note || null,
+      trade_date: tradeDate,
       confirm_duplicate: false,
+      ...(buybackId ? { buyback_sell_ids: [buybackId] } : {}),
       ...(side === "buy" && stopLoss ? { stop_loss: Number(stopLoss) } : {}),
     };
-    let data;
+    const previewRequest = () => requestJson("/api/trade-report/preview", { method: "POST", body: JSON.stringify(payload) });
+    let preview;
     try {
-      data = await requestJson("/api/trade-report", { method: "POST", body: JSON.stringify(payload) });
+      preview = await previewRequest();
     } catch (err) {
       const detail = err.data?.detail;
       if (err.status !== 409 || detail?.code !== "duplicate_trade") throw err;
       const existing = detail.existing_trade || {};
       const confirmed = confirm(
-        `检测到今天已有相同成交：${existing.side === "buy" ? "买入" : "卖出"}${existing.lots}手 @ ${existing.price}（${existing.reported_at}）。\n\n如果这是另一笔独立成交，请确认继续；如果是重复录入，请取消。`
+        `该成交日已有相同成交：${existing.side === "buy" ? "买入" : "卖出"}${existing.lots}手 @ ${existing.price}（${existing.reported_at}）。\n\n只有这是另一笔独立成交时才继续。`
       );
       if (!confirmed) {
         renderTradeStatus("已取消：检测到相同成交，本次没有重复写入。", true);
         return;
       }
       payload.confirm_duplicate = true;
-      data = await requestJson("/api/trade-report", { method: "POST", body: JSON.stringify(payload) });
+      preview = await previewRequest();
     }
+    const projected = preview.position;
+    const ledger = projected.ledger;
+    const matches = (projected.matched_buybacks || []).map(row => `${row.sell_date} 卖出 ${row.sell_price} 元 × ${row.lots} 手`).join("；");
+    if (!confirm([
+      `${tradeDate} ${code} ${side === "buy" ? "买入" : "卖出"} ${lots} 手 @ ${Number(price).toFixed(2)} 元`,
+      `录入后（截至 ${ledger.as_of}）：持仓 ${ledger.total_lots} 手，可卖 ${ledger.sellable_lots_today} 手，锁定 ${ledger.locked_t1_lots} 手。`,
+      `回补配对：${matches || "无"}；待补 ${ledger.pending_core_buyback_lots} 手。`,
+      ...(projected.risk_warning ? [`风险：${projected.risk_warning}`] : []),
+      "确认写入已成交记录？此操作不下单。",
+    ].join("\n"))) {
+      renderTradeStatus("已取消，账本未改动。");
+      return;
+    }
+    payload.expected_revision = projected.revision;
+    const data = await requestJson("/api/trade-report", { method: "POST", body: JSON.stringify(payload) });
     const pos = data.position || {};
     renderTradeStatus(
       `已记录：${code} ${side === "buy" ? "买入" : "卖出"} ${lots} 手，当前核心仓 ${pos.base_lots_remaining ?? "-"} 手，T仓 ${pos.t_lots_held ?? "-"} 手，可卖 ${pos.ledger?.sellable_lots_today ?? "-"} 手，保本成本 ${pos.ledger?.breakeven_cost ?? "-"}。` +
@@ -740,6 +789,7 @@ async function submitTradeReport() {
     document.getElementById("trade-price").value = "";
     document.getElementById("trade-stop-loss").value = "";
     document.getElementById("trade-note").value = "";
+    document.getElementById("trade-buyback").replaceChildren(new Option("自动匹配回补批次", ""));
     await refresh();
   } catch (err) {
     renderTradeStatus(`提交失败：${err.message}`, true);
@@ -889,7 +939,52 @@ async function removeSymbol(code) {
 document.getElementById("add-symbol").addEventListener("click", addSymbol);
 document.getElementById("save-write-token").addEventListener("click", saveWriteToken);
 document.getElementById("load-alert-history").addEventListener("click", loadAlertHistory);
+document.getElementById("load-announcements").addEventListener("click", async () => {
+  const button = document.getElementById("load-announcements");
+  const box = document.getElementById("announcements");
+  button.disabled = true;
+  box.textContent = "查询中…";
+  try {
+    const current = await requestJson("/api/status");
+    const symbol = current.current_symbol;
+    if (!symbol) throw new Error("请先选择股票");
+    const news = await requestJson(`/api/announcements?symbol=${encodeURIComponent(symbol)}`);
+    const status = {
+      empty: "查询窗口内未检索到公告，不代表不存在风险。",
+      unavailable: "公告数据暂不可用，未核验这段时间的公告。",
+      unsupported: "暂不支持该标的的公司公告。",
+      partial: "只返回部分可核验公告。",
+      ok: news.has_more ? "仅列最近部分公告。" : "近期公告：",
+    };
+    box.textContent = `${symbol}｜${news.source}｜${status[news.status] || status.unavailable}`;
+    const list = document.createElement("ul");
+    for (const row of news.items || []) {
+      if (!/^https:\/\/static\.cninfo\.com\.cn\/finalpage\/\d{4}-\d{2}-\d{2}\/\d+\.pdf$/i.test(row.url)) continue;
+      const li = document.createElement("li");
+      const link = document.createElement("a");
+      link.href = row.url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = `${row.published_date} ${row.title}`;
+      li.append(link);
+      list.append(li);
+    }
+    if (list.childElementCount) box.append(list);
+  } catch (error) {
+    box.textContent = `公告查询失败：${error.message}`;
+  } finally {
+    button.disabled = false;
+  }
+});
 document.getElementById("trade-submit").addEventListener("click", submitTradeReport);
+const tradeDateInput = document.getElementById("trade-date");
+tradeDateInput.value = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Shanghai" }).format(new Date());
+for (const id of ["trade-date", "trade-code"]) {
+  document.getElementById(id).addEventListener("change", () => {
+    document.getElementById("trade-buyback").replaceChildren(new Option("自动匹配回补批次", ""));
+  });
+}
+document.getElementById("trade-load-buybacks").addEventListener("click", loadTradeBuybacks);
 document.getElementById("load-trades").addEventListener("click", loadTradesForCorrection);
 document.getElementById("apply-correction").addEventListener("click", () => submitTradeCorrection(false));
 document.getElementById("delete-trade").addEventListener("click", () => submitTradeCorrection(true));

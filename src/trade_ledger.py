@@ -136,7 +136,7 @@ def replay_position(
         trade_date = _date_text(timestamp)
         if trade_date and trade_date > cutoff:
             continue
-        if previous_timestamp and timestamp and timestamp < previous_timestamp:
+        if previous_timestamp and timestamp and trade_date < _date_text(previous_timestamp):
             warnings.append(f"第{index + 1}笔成交时间早于上一笔，仍按流水顺序重放")
         previous_timestamp = timestamp or previous_timestamp
 
