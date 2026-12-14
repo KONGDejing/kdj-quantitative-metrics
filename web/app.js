@@ -518,7 +518,11 @@ async function renderDecisionPlan(symbol) {
       protective_buyback: "保护性回补",
       review: "人工复核",
     }[reverseDecision.action] || reverseDecision.action || "-";
-    const reversePriceText = reversePrice.sell_limit !== undefined && reversePrice.protective_buyback === undefined
+    const reversePriceText = reversePrice.execution === "existing_limit_buy"
+      ? `回补提醒位 ${reversePrice.profit_buyback.toFixed(2)} 元；实挂 ${reversePrice.existing_order_price.toFixed(2)} 元 × ${reversePrice.lots} 手，不重复挂单`
+      : reversePrice.buyback_review
+      ? `卖出约${reversePrice.sell_limit.toFixed(2)}，${reversePrice.expected_buyback.toFixed(2)}元仅到价观察；${reversePrice.buyback_review}`
+      : reversePrice.sell_limit !== undefined && reversePrice.protective_buyback === undefined
       ? `卖出约${reversePrice.sell_limit.toFixed(2)}，只在${reversePrice.expected_buyback.toFixed(2)}盈利回补；上涨时不高价追回`
       : reversePrice.sell_limit !== undefined
       ? `卖出约${reversePrice.sell_limit.toFixed(2)}，按约${((reversePrice.target_gap_ratio ?? 0) * 100).toFixed(1)}%价差在${reversePrice.expected_buyback.toFixed(2)}回补，向上${reversePrice.protective_buyback.toFixed(2)}保护性补回`
@@ -553,7 +557,7 @@ async function renderDecisionPlan(symbol) {
           <p>规则：${reverseRule.summary || "价格冲高且10分钟K从80以上拐头；不使用MA均线。"}</p>
           <p>结论：${reverseActionLabel}，最多${reverseDecision.max_lots ?? 0}手；${reverseDecision.summary || "-"}</p>
           <p>价位：${reversePriceText}</p>
-          <p>纪律：最多动用总仓位20%，单次最多${reverseT.max_lots_per_trade ?? 1}手，当前至少保留${reverseT.core_floor_lots ?? 0}手；盈利回补目标约${((reverseT.buyback_gap_ratio ?? 0) * 100).toFixed(1)}%。</p>
+          <p>纪律：反T额度${reverseT.quota_lots ?? 0}手，单次最多${reverseT.max_lots_per_trade ?? 1}手；${reverseT.buyback_policy || `盈利回补目标约${((reverseT.buyback_gap_ratio ?? 0) * 100).toFixed(1)}%。`}</p>
         </div>` : ""}
       ${failed ? `<div class="decision-blockers"><strong>未通过检查</strong><ul>${failed}</ul></div>` : ""}
     `;
@@ -766,11 +770,13 @@ async function submitTradeReport() {
     }
     const projected = preview.position;
     const ledger = projected.ledger;
+    const layer = projected.new_buyback_layer;
     const matches = (projected.matched_buybacks || []).map(row => `${row.sell_date} 卖出 ${row.sell_price} 元 × ${row.lots} 手`).join("；");
     if (!confirm([
       `${tradeDate} ${code} ${side === "buy" ? "买入" : "卖出"} ${lots} 手 @ ${Number(price).toFixed(2)} 元`,
       `录入后（截至 ${ledger.as_of}）：持仓 ${ledger.total_lots} 手，可卖 ${ledger.sellable_lots_today} 手，锁定 ${ledger.locked_t1_lots} 手。`,
       `回补配对：${matches || "无"}；待补 ${ledger.pending_core_buyback_lots} 手。`,
+      ...(layer ? [`本笔${layer.review_only ? "仅观察" : "回补参考"}：${layer.profit_buyback.toFixed(2)} 元 × ${layer.lots} 手。${layer.review_reason || ""}`] : []),
       ...(projected.risk_warning ? [`风险：${projected.risk_warning}`] : []),
       "确认写入已成交记录？此操作不下单。",
     ].join("\n"))) {

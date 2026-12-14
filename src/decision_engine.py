@@ -685,7 +685,8 @@ def format_wechat_plan(plan: dict[str, Any]) -> str:
             refs.append(f"其余{len(normal)-3}档见收盘清单")
         if refs:
             lines.append("待回补参考（不是挂单）：" + "；".join(refs))
-        review = [f"{row['profit_buyback']:.2f}元" for row in layers if row.get("review_only")]
+        review = [f"{row['profit_buyback']:.2f}元" + (f"（{row['review_reason']}）" if row.get("review_reason") else "")
+                  for row in layers if row.get("review_only")]
         if review:
             lines.append("仅到价观察，不给买入指令：" + "、".join(review))
     if price.get("execution") == "limit_zone":
@@ -699,6 +700,8 @@ def format_wechat_plan(plan: dict[str, Any]) -> str:
     signal = reverse.get("signal") or {}
     if reverse.get("enabled") and signal.get("spike_price") is not None:
         lines.append(f"反T冲高参考{signal['spike_price']:.2f}元；新开反T当前可用额度{signal.get('available_lots', 0)}手，仍须满足K拐头等条件。")
+        if reverse.get("buyback_policy"):
+            lines.append(reverse["buyback_policy"])
     stop = plan.get("stop_loss") or {}
     if stop.get("price") is not None:
         lines.append(f"已设止损{stop['price']:.2f}元。")
@@ -916,7 +919,8 @@ def format_decision_plan(plan: dict[str, Any]) -> str:
             f"反T额度：总仓位{float(reverse_t.get('allocation_ratio', 0)) * 100:.0f}%，"
             f"当前最多{reverse_t.get('quota_lots', 0)}手；"
             f"单次最多{reverse_t.get('max_lots_per_trade', 1)}手，至少保留{reverse_t.get('core_floor_lots', 0)}手核心仓；"
-            f"盈利回补目标约{float(reverse_t.get('buyback_gap_ratio', 0)) * 100:.1f}%。"
+            + (reverse_t.get("buyback_policy") or
+               f"盈利回补目标约{float(reverse_t.get('buyback_gap_ratio', 0)) * 100:.1f}%。")
         )
         if reverse_t.get("quota_rounding") == "nearest":
             basis = int(reverse_t.get("quota_basis_lots", 0) or 0)
@@ -974,7 +978,10 @@ def format_decision_plan(plan: dict[str, Any]) -> str:
             f"最多{t_decision.get('max_lots', 0)}手。"
             f"{t_decision.get('summary') or ''}"
         )
-        if t_price.get("sell_limit") is not None and t_price.get("protective_buyback") is None:
+        if t_price.get("buyback_review"):
+            lines.append(f"反T价位：{t_price['sell_limit']:.2f}附近卖出；"
+                         f"{t_price['expected_buyback']:.2f}仅到价观察，{t_price['buyback_review']}。")
+        elif t_price.get("sell_limit") is not None and t_price.get("protective_buyback") is None:
             lines.append(
                 f"反T价位：{t_price['sell_limit']:.2f}附近卖出；"
                 f"只在{t_price['expected_buyback']:.2f}盈利回补，上涨时不高价追回。"

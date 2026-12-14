@@ -14,7 +14,7 @@ from .account_context import OWNER, current_account_id
 from .runtime_state import add_correction_audit, load_runtime_state, save_monitor_state
 from .trade_fees import estimate_trade_fee
 from .trade_ledger import apply_ledger_summary, replay_position
-from .reverse_t_engine import pending_buyback_layers
+from .reverse_t_engine import buyback_terms, pending_buyback_layers
 from .live_quotes import market_session, quote_time, quote_view
 from .stop_loss import entry_stop_error, stop_latched, stop_price
 
@@ -248,6 +248,29 @@ class AppState:
                 self.quotes[str(code)] = dict(quote)
             self.quote_monitor = {"checked_at": now.isoformat(timespec="seconds"), "error": error}
 
+    def _sale_terms(self, code: str, position: dict, day: str, price: float,
+                    prior: Optional[dict] = None) -> Optional[dict]:
+        """Use only a matching session's comparison base, including for backfills."""
+        from .trading_calendar import next_session
+        rule = position.get("reverse_t") or {}
+        if not (rule.get("enabled") and rule.get("adaptive_buyback")):
+            return None
+        rows = (self.series.get(code) or {}).get("1d") or []
+        dated = {str(r.get("timestamp") or r.get("date") or "")[:10]: r for r in rows}
+        days = sorted(d for d in dated if d and d < day)
+        quote = self.quotes.get(code) or {}
+        stamp = quote_time(quote.get("timestamp"))
+        base = (prior or {}).get("previous_close")
+        if not base and stamp and stamp.date().isoformat() == day:
+            base = quote.get("previous_close")
+        if not base and days and next_session(days[-1], self.config) == day:
+            base = dated[days[-1]].get("close")
+        try:
+            previous = float(base or 0)
+        except (TypeError, ValueError):
+            previous = 0
+        return buyback_terms(rule, price, previous, [dated[d] for d in days[-6:]])
+
     def report_trade(self, code: str, side: str, lots: int, price: Optional[float] = None,
                      note: Optional[str] = None, bucket: str = "auto",
                      confirm_duplicate: bool = False, stop_loss: Optional[float] = None,
@@ -281,8 +304,10 @@ class AppState:
             normalized_bucket = str(bucket or "auto").strip().lower()
             if normalized_bucket not in {"auto", "core", "tactical"}:
                 raise ValueError("bucket 必须是 auto、core 或 tactical")
+            terms = (self._sale_terms(code, pos, actual_day, float(price))
+                     if side == "sell" and normalized_bucket != "tactical" else None)
             revision = sha256(json.dumps([pos, today, code, side, lots, float(price), note, normalized_bucket,
-                                          actual_day, confirm_duplicate, stop_loss, buyback_sell_ids],
+                                          actual_day, confirm_duplicate, stop_loss, buyback_sell_ids, terms],
                                          sort_keys=True, default=str).encode()).hexdigest()
             if expected_revision is not None and expected_revision != revision:
                 raise TradePreviewChanged("成交内容或账本已变化，请重新预览后再提交")
@@ -388,6 +413,8 @@ class AppState:
                 elif buyback_sell_ids is not None:
                     raise ValueError("当前没有启用反T回补规则")
             if side == "sell":
+                if terms:
+                    report["buyback_terms"] = terms
                 before_sale = replay_position(pos, as_of=actual_day, strict=True)
                 bucket_lots = (
                     int(before_sale.get("total_lots", 0) or 0)
@@ -412,6 +439,8 @@ class AppState:
             history.insert(index, report)
             pos["trade_history"] = history
             ledger = replay_position(pos, as_of=today, strict=True)
+            new_layer = next((row for row in pending_buyback_layers(pos.get("reverse_t") or {}, ledger)
+                              if row.get("sell_trade_id") == report["id"]), None) if terms else None
 
             if stop_loss is not None:
                 pos["stop_loss"] = float(stop_loss)
@@ -427,7 +456,7 @@ class AppState:
                 stored = self.config.setdefault("trade_plan", {}).setdefault("positions", {}).setdefault(position_key, {})
                 stored.update(pos)
             return {**pos, "ledger": ledger, "risk_warning": warning, "recorded_trade": report,
-                    "matched_buybacks": matched_batches, "revision": revision}
+                    "matched_buybacks": matched_batches, "new_buyback_layer": new_layer, "revision": revision}
 
     def correct_trade(
         self,
@@ -481,6 +510,16 @@ class AppState:
                         corrected.pop("bucket", None)
                     else:
                         corrected["bucket"] = bucket
+                if {"price", "side", "reported_at", "bucket"}.intersection(replacement):
+                    prior = corrected.pop("buyback_terms", None)
+                    day = str(corrected["reported_at"])[:10]
+                    if corrected["side"] == "sell" and corrected.get("bucket") != "tactical":
+                        terms = self._sale_terms(
+                            code, pos, day, float(corrected["price"]),
+                            prior if day == str(history[index]["reported_at"])[:10] else None,
+                        )
+                        if terms:
+                            corrected["buyback_terms"] = terms
                 history[index] = corrected
 
             candidate = deepcopy(pos)

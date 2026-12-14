@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from math import floor
+from decimal import Decimal
+from math import floor, isfinite
 from typing import Any, Optional
 
 
@@ -17,15 +18,47 @@ def _floor_price(value: float) -> float:
     return floor(max(0.0, float(value)) * 100 + 1e-9) / 100
 
 
+def _base_gap(rule: dict) -> float:
+    return min(0.10, max(0.001, float(rule.get("buyback_gap_ratio") or 0.015)))
+
+
+def buyback_terms(rule: dict, sale: float, previous_close: Optional[float],
+                  prior_bars: list[dict]) -> dict:
+    """Freeze the *sale's* tier, never the day's high or a later day's quote."""
+    terms = {"gap": _base_gap(rule)}
+    if not rule.get("adaptive_buyback"):
+        return terms
+    if not previous_close or not isfinite(previous_close) or previous_close <= 0:
+        return {**terms, "review": "卖出日前收缺失，无法确认涨幅档位"}
+    terms["previous_close"] = previous_close
+    price, base = Decimal(str(sale)), Decimal(str(previous_close))
+    if price > base * Decimal("1.03"):
+        terms["gap"] = 0.02
+    if price > base * Decimal("1.04"):
+        # A range is context for review, not a forecast of a post-sale drawdown.
+        bars = prior_bars[-6:]
+        try:
+            ranges = [(float(b["high"]) - float(b["low"])) / float(a["close"])
+                      for a, b in zip(bars, bars[1:])]
+        except (KeyError, TypeError, ValueError, ZeroDivisionError):
+            ranges = []
+        detail = (f"此前5日平均振幅{sum(ranges) / 5:.2%}"
+                  if len(ranges) == 5 and all(isfinite(x) and x >= 0 for x in ranges)
+                  else "此前5日振幅数据不足")
+        terms["review"] = f"卖出涨幅超过4%，{detail}，2%仅供复核"
+    return terms
+
+
 def pending_buyback_layers(config: dict, ledger: dict) -> list[dict]:
     watch = config.get("buyback_watch") or {}
     prices = watch.get("prices") or {}
     review_only = watch.get("review_only") or {}
-    gap = min(0.10, max(0.001, float(config.get("buyback_gap_ratio") or 0.015)))
     layers = []
     for batch in ledger.get("pending_core_buyback_batches") or []:
         sell_price = float(batch["sell_price"])
         sale_id = batch.get("sell_trade_id")
+        terms = batch.get("buyback_terms") or {}
+        gap = terms.get("gap", _base_gap(config))
         layers.append({
             "sell_reference": _round_price(sell_price),
             "sell_date": batch.get("sell_date"),
@@ -36,6 +69,10 @@ def pending_buyback_layers(config: dict, ledger: dict) -> list[dict]:
         })
         if sale_id in review_only:
             layers[-1].update(review_only=True, armed_on=str(review_only[sale_id]))
+        elif sale_id not in prices and terms.get("review"):
+            layers[-1].update(review_only=True, armed_on=batch["sell_date"], review_reason=terms["review"])
+        if terms and sale_id not in prices:
+            layers[-1]["target_gap_ratio"] = gap
     if layers and all(layer["watched"] for layer in layers):
         layers.sort(key=lambda layer: layer["profit_buyback"], reverse=True)
     return layers
@@ -56,8 +93,9 @@ def buyback_restore_lots(ledger: dict) -> int:
 
 def format_buyback_layer(row: dict) -> str:
     if row.get("review_only"):
+        reason = f"；{row['review_reason']}" if row.get("review_reason") else ""
         return (f"{row['sell_date']} 卖出 {row['sell_reference']:.2f} 元"
-                f" → {row['profit_buyback']:.2f} 元到价观察，{row['lots']} 手；不是买入指令")
+                f" → {row['profit_buyback']:.2f} 元到价观察，{row['lots']} 手{reason}；不是买入指令")
     return (f"{row['sell_date']} 卖出 {row['sell_reference']:.2f} 元"
             f" → 回补 {row['profit_buyback']:.2f} 元，{row['lots']} 手")
 
@@ -133,7 +171,7 @@ def build_reverse_t_plan(
     config = position.get("reverse_t") or {}
     enabled = bool(config.get("enabled", False))
     ratio = min(0.5, max(0.0, float(config.get("allocation_ratio", 0.20) or 0.20)))
-    buyback_gap_ratio = min(0.10, max(0.001, float(config.get("buyback_gap_ratio", 0.015) or 0.015)))
+    buyback_gap_ratio = _base_gap(config)
     sell_spike_ratio = min(0.10, max(0.001, float(config.get("sell_spike_ratio", 0.020) or 0.020)))
     # The ledger target includes outstanding reverse-T buybacks.  Selling old
     # shares must not shrink the quota before those shares have been restored.
@@ -194,6 +232,11 @@ def build_reverse_t_plan(
     }
     if not enabled:
         return plan
+    if config.get("adaptive_buyback"):
+        plan["buyback_policy"] = (
+            f"按卖价较前收涨幅分档：≤3%回补价差{buyback_gap_ratio:.1%}，"
+            "超过3%用2%，超过4%仅按2%提示复核；指定价优先。"
+        )
 
     # Retain the original MA trend filter as a parked, configurable rule.
     # It is calculated for future review but does not affect execution while
@@ -299,7 +342,8 @@ def build_reverse_t_plan(
 
     def apply_sell_decision(*, existing_buyback_plan: Optional[dict] = None) -> None:
         lots = min(max_per_trade, available_lots)
-        expected_buyback = _floor_price(float(current) * (1.0 - buyback_gap_ratio))
+        terms = buyback_terms(config, current, previous_close, daily)
+        expected_buyback = _floor_price(float(current) * (1.0 - terms["gap"]))
         minimum_spread = float(current) - expected_buyback
         pending_note = (
             f"；已有{pending}手待补回，本次使用剩余{remaining_quota_lots}手额度"
@@ -317,7 +361,8 @@ def build_reverse_t_plan(
         plan["price_plan"] = {
             "sell_limit": _round_price(float(current)),
             "expected_buyback": expected_buyback,
-            "target_gap_ratio": round(buyback_gap_ratio, 6),
+            "target_gap_ratio": round(terms["gap"], 6),
+            "buyback_review": terms.get("review"),
             "minimum_spread": _round_price(minimum_spread),
             "existing_buyback_layers": layers,
         }
@@ -401,7 +446,7 @@ def build_reverse_t_plan(
                 "watched": bool(active_batch.get("watched")),
                 "sell_reference": _round_price(float(reference_sell)) if reference_sell is not None else None,
                 "profit_buyback": formula_target,
-                "target_gap_ratio": round(buyback_gap_ratio, 6),
+                "target_gap_ratio": active_batch.get("target_gap_ratio", buyback_gap_ratio),
                 "existing_order_price": buy_limit,
                 "existing_order_gap_ratio": (
                     round((float(reference_sell) - buy_limit) / float(reference_sell), 6)
@@ -415,13 +460,14 @@ def build_reverse_t_plan(
             }
             if active_batch.get("watched"):
                 plan["price_plan"]["target_gap_ratio"] = round((reference_sell - formula_target) / reference_sell, 6)
+            target_label = "指定提醒位" if active_batch.get("watched") else "公式回补位"
             if execution_enabled and current is not None and formula_target is not None and current <= formula_target and max_order_lots > 0:
                 plan["decision"] = {
                     "status": "executable",
                     "action": "manage_existing_buyback",
                     "max_lots": max_order_lots,
                     "summary": (
-                        f"价格已进入公式回补位{formula_target:.2f}元；已有{buy_limit:.2f}元回补挂单，"
+                        f"价格已进入{target_label}{formula_target:.2f}元；已有{buy_limit:.2f}元回补挂单，"
                         "不要新增第二张，先确认原单是否成交，未成交时只调整原单。"
                     ),
                 }
@@ -429,13 +475,13 @@ def build_reverse_t_plan(
                 existing_buyback_plan = dict(plan["price_plan"])
                 apply_sell_decision(existing_buyback_plan=existing_buyback_plan)
             else:
-                relation = "属于同一合理回补区间" if within_tolerance else "与公式回补位存在偏差"
+                relation = "属于同一合理回补区间" if within_tolerance else "不重复挂单"
                 plan["decision"] = {
                     "status": "watch",
                     "action": "wait_limit_buy",
                     "max_lots": 0,
                     "summary": (
-                        f"公式回补位{formula_target:.2f}元；已有{buy_limit:.2f}元回补{lots}手挂单，"
+                        f"{target_label}{formula_target:.2f}元；已有{buy_limit:.2f}元回补{lots}手挂单，"
                         f"{relation}，继续等待。"
                     ),
                 }
@@ -459,7 +505,7 @@ def build_reverse_t_plan(
         plan["price_plan"] = {
             "sell_reference": _round_price(float(reference_sell)),
             "profit_buyback": target,
-            "target_gap_ratio": round(buyback_gap_ratio, 6),
+            "target_gap_ratio": active_batch.get("target_gap_ratio", buyback_gap_ratio),
             "minimum_spread": _round_price(minimum_spread),
             "buyback_layers": layers,
             "watched": bool(active_batch.get("watched")),
@@ -529,10 +575,11 @@ def build_reverse_t_plan(
         lots = max(1, int(open_sell_order.get("lots", 1) or 1))
         sell_limit = _round_price(float(open_sell_order.get("limit_price", 0) or 0))
         configured_buyback = open_sell_order.get("conditional_buyback_price")
+        terms = buyback_terms(config, sell_limit, previous_close, daily)
         expected_buyback = (
             _round_price(float(configured_buyback))
             if configured_buyback is not None
-            else _floor_price(sell_limit * (1.0 - buyback_gap_ratio))
+            else _floor_price(sell_limit * (1.0 - terms["gap"]))
         )
         plan["decision"] = {
             "status": "watch",
@@ -545,7 +592,9 @@ def build_reverse_t_plan(
             "sell_limit": sell_limit,
             "lots": lots,
             "expected_buyback": expected_buyback,
-            "target_gap_ratio": round((sell_limit - expected_buyback) / sell_limit, 6) if sell_limit else 0,
+            "target_gap_ratio": (terms["gap"] if configured_buyback is None else
+                                 round((sell_limit - expected_buyback) / sell_limit, 6) if sell_limit else 0),
+            "buyback_review": terms.get("review") if configured_buyback is None else None,
             "order_id": open_sell_order.get("id"),
             "user_directed": True,
         }

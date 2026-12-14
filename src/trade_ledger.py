@@ -226,6 +226,7 @@ def replay_position(
                             "reported_at": timestamp,
                             "trade_id": trade.get("id"),
                             "fee_per_lot": fee / lots,
+                            "buyback_terms": trade.get("buyback_terms"),
                         })
             if position_exit and sold_core_lots > 0:
                 # A completed position cycle is not a reverse-T sell waiting to
@@ -287,6 +288,7 @@ def replay_position(
             "sell_price": round(float(item["price"]), 4),
             "sell_date": _date_text(item.get("reported_at")),
             "sell_trade_id": item.get("trade_id"),
+            **({"buyback_terms": item["buyback_terms"]} if item.get("buyback_terms") else {}),
         }
         for item in reversed(pending_core_sales)
     ]

@@ -277,7 +277,7 @@ def notify_reverse_t(config: dict[str, Any], symbol: dict[str, Any], plan: dict[
         f"{symbol.get('name') or symbol['code']}机械反T提醒",
         f"股票：{symbol.get('name') or symbol['code']}({symbol['code']})",
         (
-            f"机械结论：公式回补区已到，处理现有{decision.get('max_lots', 0)}手回补单；不要新增第二张。"
+            f"机械结论：回补提醒位已到，处理现有{decision.get('max_lots', 0)}手回补单；不要新增第二张。"
             if action == "manage_existing_buyback" else
             f"机械结论：现在执行{action_label}{decision.get('max_lots', 0)}手。"
         ),
@@ -295,12 +295,14 @@ def notify_reverse_t(config: dict[str, Any], symbol: dict[str, Any], plan: dict[
     if action == "sell_core_for_reverse_t":
         lines.extend([
             f"卖出限价：{float(price['sell_limit']):.2f}元；低于该价不追卖。",
-            f"盈利回补：{float(price['expected_buyback']):.2f}（约低于实际卖价{target_gap * 100:.1f}%）",
+            (f"回补观察价：{price['expected_buyback']:.2f}元，{price['buyback_review']}，不是买入指令。"
+             if price.get("buyback_review") else
+             f"预计盈利回补：{float(price['expected_buyback']):.2f}（价差约{target_gap * 100:.1f}%，按实际成交重算）"),
             f"保护性回补：{float(price['protective_buyback']):.2f}",
         ])
     elif action == "manage_existing_buyback":
         lines.extend([
-            f"公式最高回补价：{float(price['profit_buyback']):.2f}元（按实际卖价低{target_gap * 100:.1f}%）",
+            f"回补提醒位：{float(price['profit_buyback']):.2f}元（较实际卖价低{target_gap * 100:.1f}%）",
             f"现有挂单：{float(price['existing_order_price']):.2f}元买回{decision.get('max_lots', 0)}手。",
             "操作：先查看原单；若未成交，只改原单价格，不另挂一张买单。",
         ])

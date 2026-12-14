@@ -116,7 +116,8 @@ trade_plan:
         trend_slope_days: 5
         sell_spike_ratio: 0.020 # 较前收冲高约2.0%后才观察K值拐头
         intraday_k_high: 80
-        buyback_gap_ratio: 0.015 # 按实际卖出价下方约1.5%盈利回补
+        buyback_gap_ratio: 0.015 # 普通回补价差
+        adaptive_buyback: true # 新卖出较前收涨幅>3%用2%，>4%只提示复核；单独指定价优先
         protective_buyback_enabled: false # 上涨时不高价追回，允许暂时少持1手
       shadow_tracking_enabled: true
       shadow_horizons: [5, 10, 20, 30, 60]
