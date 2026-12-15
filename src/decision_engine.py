@@ -5,7 +5,7 @@ from math import floor, isfinite
 from typing import Any, Optional
 
 from .pending_orders import active_pending_orders
-from .reverse_t_engine import build_reverse_t_plan
+from .reverse_t_engine import build_reverse_t_plan, format_buyback_price
 from .trade_fees import estimate_trade_fee
 from .trade_ledger import LOT_SIZE, replay_position
 from .stop_loss import enforce_stop_loss
@@ -680,7 +680,7 @@ def format_wechat_plan(plan: dict[str, Any]) -> str:
     lines.append("已登记有效委托：" + (order_text or "无；到价不等于成交"))
     if layers:
         normal = sorted((row for row in layers if not row.get("review_only")), key=lambda row: row["profit_buyback"], reverse=True)
-        refs = [f"{row['sell_reference']:.2f}→{row['profit_buyback']:.2f}元×{row['lots']}手" for row in normal[:3]]
+        refs = [f"{row['sell_reference']:.2f}→{format_buyback_price(row)}元×{row['lots']}手" for row in normal[:3]]
         if len(normal) > 3:
             refs.append(f"其余{len(normal)-3}档见收盘清单")
         if refs:
@@ -877,6 +877,11 @@ def format_decision_plan(plan: dict[str, Any]) -> str:
         lines.append(
             f"执行价位：已有{price_plan['price']:.2f}元买入{price_plan['lots']}手挂单；条件失效即复核，不重复下单。"
         )
+    elif price_plan and price_plan.get("buyback_reference_low") is not None:
+        lines.append(
+            f"回补参考区间 {format_buyback_price(price_plan)} 元，"
+            f"{price_plan['profit_buyback']:.2f} 元及以下提醒。"
+        )
     elif (
         price_plan
         and price_plan.get("profit_buyback") is not None
@@ -991,6 +996,11 @@ def format_decision_plan(plan: dict[str, Any]) -> str:
                 f"反T价位：{t_price['sell_limit']:.2f}附近卖出；"
                 f"按约{float(t_price.get('target_gap_ratio', 0)) * 100:.1f}%价差在{t_price['expected_buyback']:.2f}回补，"
                 f"向上{t_price['protective_buyback']:.2f}保护性补回。"
+            )
+        elif t_price.get("buyback_reference_low") is not None:
+            lines.append(
+                f"反T回补参考区间 {format_buyback_price(t_price)} 元，"
+                f"{t_price['profit_buyback']:.2f} 元及以下提醒，跌破区间下沿仍提醒。"
             )
         elif t_price.get("profit_buyback") is not None and t_price.get("protective_buyback") is None:
             lines.append(

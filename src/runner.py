@@ -940,7 +940,7 @@ def _send_buyback_watch_alerts(config: dict, quotes: dict, now: datetime) -> Non
                            f"{format_buyback_layer(row)}。\n只提醒，未挂单，不自动买入。")
                 ok = bool(send_pushplus(config, f"{name}到价观察", content))
                 mark_task_channel(key, armed_on, "pushplus", ok)
-        targets = [(row["sell_trade_id"], row["profit_buyback"], format_buyback_layer(row))
+        targets = [(row["sell_trade_id"], row["profit_buyback"], format_buyback_layer(row, current_price=price))
                    for row in layers if not row.get("review_only")]
         for order in active_pending_orders(position, day):
             if order.get("side") != "buy" or order.get("bucket") == "tactical":
@@ -1776,27 +1776,21 @@ def _load_strategy_context(code: str) -> str:
     if current_account_id() != OWNER:
         return (str(state.config.get("strategy_notes") or "只依据本账号配置、真实持仓和确定性计划复核。")
                 + "\n不得引用其他账号的仓位、资金、交易历史或个人规则。")
-    import os
-    memory_dir = "/data/kongdejing/.claude/projects/-data-kongdejing-workspace-kdj-quantitative-metrics/memory"
+    from pathlib import Path
 
-    # 交易记忆已收敛为单一权威摘要，不再加载旧阶段计划或纠错快照。
-    strategy_files = ["canonical_trading_context.md"]
-
-    contexts = []
-    for filename in strategy_files:
-        filepath = os.path.join(memory_dir, filename)
-        if os.path.exists(filepath):
-            with open(filepath, "r", encoding="utf-8") as f:
-                content = f.read()
-                # 提取核心内容（去掉frontmatter）
-                if "---" in content:
-                    parts = content.split("---")
-                    if len(parts) >= 3:
-                        content = parts[2].strip()
-                contexts.append(content[:4000])  # 单一权威摘要，保留完整策略和最终持仓
-
-    if contexts:
-        return "\n\n".join(contexts)
+    # Legacy deployments stored the owner's context under the project-specific
+    # directory in their own home. Never read a different user's memory.
+    project = Path(__file__).resolve().parents[1]
+    home = Path.home()
+    if project == home / "workspace" / "kdj" / "quantitative-metrics":
+        memory_dir = home / ".claude" / "projects" / str(project).replace("/", "-") / "memory"
+        context = memory_dir / "canonical_trading_context.md"
+        if context.is_file():
+            content = context.read_text(encoding="utf-8")
+            if content.startswith("---") and content.count("---") >= 2:
+                content = content.split("---", 2)[2].strip()
+            if content:
+                return content[:4000]
 
     # 默认战略描述
     return (

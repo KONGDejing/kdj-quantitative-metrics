@@ -52,6 +52,7 @@ def buyback_terms(rule: dict, sale: float, previous_close: Optional[float],
 def pending_buyback_layers(config: dict, ledger: dict) -> list[dict]:
     watch = config.get("buyback_watch") or {}
     prices = watch.get("prices") or {}
+    reference_lows = watch.get("reference_lows") or {}
     review_only = watch.get("review_only") or {}
     layers = []
     for batch in ledger.get("pending_core_buyback_batches") or []:
@@ -67,6 +68,12 @@ def pending_buyback_layers(config: dict, ledger: dict) -> list[dict]:
             "profit_buyback": float(prices[sale_id]) if sale_id in prices else _floor_price(sell_price * (1 - gap)),
             "watched": sale_id in prices,
         })
+        # A lower reference describes a price zone. It must not suppress a
+        # quote that gaps below the zone or create a second batch of shares.
+        low = reference_lows.get(sale_id)
+        if (sale_id in prices and isinstance(low, (int, float)) and not isinstance(low, bool)
+                and 0 < low < layers[-1]["profit_buyback"]):
+            layers[-1]["buyback_reference_low"] = _round_price(low)
         if sale_id in review_only:
             layers[-1].update(review_only=True, armed_on=str(review_only[sale_id]))
         elif sale_id not in prices and terms.get("review"):
@@ -91,13 +98,24 @@ def buyback_restore_lots(ledger: dict) -> int:
     return int(ledger.get("total_lots", 0) or 0) + int(ledger.get("pending_core_buyback_lots", 0) or 0)
 
 
-def format_buyback_layer(row: dict) -> str:
+def format_buyback_price(row: dict) -> str:
+    low = row.get("buyback_reference_low")
+    high = row["profit_buyback"]
+    return f"{low:.2f}–{high:.2f}" if low is not None else f"{high:.2f}"
+
+
+def format_buyback_layer(row: dict, *, current_price: Optional[float] = None) -> str:
     if row.get("review_only"):
         reason = f"；{row['review_reason']}" if row.get("review_reason") else ""
         return (f"{row['sell_date']} 卖出 {row['sell_reference']:.2f} 元"
                 f" → {row['profit_buyback']:.2f} 元到价观察，{row['lots']} 手{reason}；不是买入指令")
+    note = ""
+    low = row.get("buyback_reference_low")
+    if low is not None:
+        note = ("（当前已低于区间）" if current_price is not None and current_price < low
+                else f"（{row['profit_buyback']:.2f} 元及以下提醒）")
     return (f"{row['sell_date']} 卖出 {row['sell_reference']:.2f} 元"
-            f" → 回补 {row['profit_buyback']:.2f} 元，{row['lots']} 手")
+            f" → 回补 {format_buyback_price(row)} 元，{row['lots']} 手{note}")
 
 
 def _mean(values: list[float]) -> Optional[float]:
@@ -460,14 +478,18 @@ def build_reverse_t_plan(
             }
             if active_batch.get("watched"):
                 plan["price_plan"]["target_gap_ratio"] = round((reference_sell - formula_target) / reference_sell, 6)
+            if "buyback_reference_low" in active_batch:
+                plan["price_plan"]["buyback_reference_low"] = active_batch["buyback_reference_low"]
             target_label = "指定提醒位" if active_batch.get("watched") else "公式回补位"
             if execution_enabled and current is not None and formula_target is not None and current <= formula_target and max_order_lots > 0:
+                price_note = ("价格已低于区间" if current < active_batch.get("buyback_reference_low", 0)
+                              else f"价格已进入{target_label}{formula_target:.2f}元")
                 plan["decision"] = {
                     "status": "executable",
                     "action": "manage_existing_buyback",
                     "max_lots": max_order_lots,
                     "summary": (
-                        f"价格已进入{target_label}{formula_target:.2f}元；已有{buy_limit:.2f}元回补挂单，"
+                        f"{price_note}，已有{buy_limit:.2f}元回补挂单，"
                         "不要新增第二张，先确认原单是否成交，未成交时只调整原单。"
                     ),
                 }
@@ -517,12 +539,16 @@ def build_reverse_t_plan(
         lots = min(pending, active_batch_lots, max_per_trade)
         if active_batch.get("watched"):
             plan["price_plan"]["target_gap_ratio"] = round(minimum_spread / reference_sell, 6)
+        if "buyback_reference_low" in active_batch:
+            plan["price_plan"]["buyback_reference_low"] = active_batch["buyback_reference_low"]
         if lots > 0 and execution_enabled and current is not None and current <= target:
+            below_range = current < active_batch.get("buyback_reference_low", 0)
+            price_note = "价格已低于区间" if below_range else "价格已回落到盈利回补位"
             plan["decision"] = {
                 "status": "executable",
                 "action": "buyback_core",
                 "max_lots": lots,
-                "summary": f"价格已回落到盈利回补位，补回{lots}手核心仓，完成反T。",
+                "summary": f"{price_note}，补回{lots}手核心仓，完成反T。",
             }
         elif (
             protective_buyback_enabled

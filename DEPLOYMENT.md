@@ -26,11 +26,11 @@
 
 ```bash
 systemctl --user stop kdj-alert.service
-.venv/bin/python scripts/migrate-wechat-accounts.py --apply --account-id wechat2 --name '微信账号2'
+.venv/bin/python scripts/migrate-wechat-accounts.py --apply --account-id demo_user --name '示例账号'
 systemctl --user start kdj-alert.service
 ```
 
-已确认自选股时可额外传`--symbol 600498 --symbol-name 烽火通信`。迁移仅复制该股票的指标研究阈值和机械参数模板；不复制持仓、成交、成本、历史止损或参考买价。反T模板默认关闭，待本人确认持仓、止损和规则后启用。脚本拒绝重复迁移，并把原配置备份到私有`accounts/migration_backups/`。新账号初始登录密钥仅保存在其私有`onboarding-access-key.txt`，不输出到日志或提交Git。
+已确认自选股时可额外传`--symbol "$SYMBOL" --symbol-name "$SYMBOL_NAME"`，两个变量分别填写该账号确认的证券代码和名称。迁移仅复制该股票的指标研究阈值和机械参数模板；不复制持仓、成交、成本、历史止损或参考买价。反T模板默认关闭，待本人确认持仓、止损和规则后启用。脚本拒绝重复迁移，并把原配置备份到私有`accounts/migration_backups/`。新账号初始登录密钥仅保存在其私有`onboarding-access-key.txt`，不输出到日志或提交Git。
 
 ### 数据与备份边界
 
@@ -49,6 +49,14 @@ systemctl --user start kdj-alert.service
 ```
 
 账号专项测试使用临时目录和模拟推送，不改真实账本、不向真实微信发测试交易。覆盖匿名/越权访问、并发请求身份隔离、同股不同参数、发送失败独立重试、成交重放、迁移保全及行情共享。若安装了Chrome与Node，还会用两个独立浏览器会话验证登录、规则编辑、成交录入和退出。
+
+## Mac 本地运行与网络分流
+
+使用 Mac 迁移包启动时，由用户的 LaunchAgent 运行 `runtime/start_mac.py`。面板仅监听 `127.0.0.1:8311`。使用原账号和登录密钥。迁移包的解密密钥只在导入时使用。交易时段需保持 Mac 唤醒并联网。
+
+可在该 LaunchAgent 的 `EnvironmentVariables` 中设置 `KDJ_DIRECT_INTERFACE`。先用 `networksetup -listallhardwareports` 确认 Wi-Fi 接口名，常见值是 `en0`。重新加载 LaunchAgent 后，服务会为已列出的国内行情和公告接口、PushPlus 以及配置的 SMTP 服务器绑定该接口，并优先使用 Wi-Fi 的 DHCP 域名服务器。HTTPS 和 SMTP 均保留证书校验。其他应用和外部模型请求沿用系统网络。删除该变量后重新加载可恢复默认行为。
+
+实时日线及 5、10 分钟行情在东方财富或新浪超时时会暂时跳过慢源。腾讯备用分钟线按相邻的两根 5 分钟线合成 10 分钟线，不跨午休、日期或缺口拼接。收盘后仍按独立报价核对最后一根 K 线。查看 `logs/local-service.log` 和面板的任务回执可分别核对行情和推送结果。
 
 ## 推荐方案：systemd user service
 
@@ -95,7 +103,7 @@ python3 -m pip install -U --force-reinstall "numpy<2" "pandas<2.2" numexpr bottl
 先确认依赖和私有配置已准备好：
 
 ```bash
-cd /data/kongdejing/workspace/kdj/quantitative-metrics
+cd /path/to/quantitative-metrics
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 cp config.example.yaml config.yaml

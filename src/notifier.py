@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import smtplib
 from email.mime.text import MIMEText
 from email.utils import formataddr
 from typing import Any
@@ -9,12 +8,14 @@ from typing import Any
 import requests
 
 from .logger import alert_logger, app_logger
+from .mac_network import smtp_client
+from .reverse_t_engine import format_buyback_price
 from .account_context import OWNER, current_account_id
 
 PLACEHOLDER_PASSWORDS = {"", "请填写QQ邮箱SMTP授权码", "请填写163邮箱SMTP授权码", "你的邮箱授权码"}
 PLACEHOLDER_TOKENS = {"", "你的pushplus token", "你的PushplusToken"}
 
-PUSHPLUS_URL = "http://www.pushplus.plus/send"
+PUSHPLUS_URL = "https://www.pushplus.plus/send"
 
 
 def _split_tokens(value: str) -> list[str]:
@@ -73,7 +74,7 @@ def send_email(config: dict[str, Any], subject: str, content: str) -> bool:
     message["Subject"] = subject
 
     try:
-        with smtplib.SMTP_SSL(email_config["smtp_host"], int(email_config.get("smtp_port", 465))) as server:
+        with smtp_client(email_config["smtp_host"], int(email_config.get("smtp_port", 465))) as server:
             server.login(email_config["username"], password)
             server.sendmail(from_addr, to_addrs, message.as_string())
         return True
@@ -103,6 +104,7 @@ def send_pushplus(config: dict[str, Any], title: str, content: str) -> bool:
                 PUSHPLUS_URL,
                 json={"token": token, "title": title, "content": content, "template": "txt"},
                 timeout=10,
+                allow_redirects=False,
             )
             result = resp.json()
             if result.get("code") != 200:
@@ -290,6 +292,8 @@ def notify_reverse_t(config: dict[str, Any], symbol: dict[str, Any], plan: dict[
         ),
     ]
     protective_disabled = price.get("protective_buyback") is None
+    if price.get("buyback_reference_low") is not None:
+        lines.append(f"回补参考区间 {format_buyback_price(price)} 元，{price['profit_buyback']:.2f} 元及以下提醒。")
     if protective_disabled:
         price = {**price, "protective_buyback": 0.0}
     if action == "sell_core_for_reverse_t":
@@ -321,7 +325,7 @@ def notify_reverse_t(config: dict[str, Any], symbol: dict[str, Any], plan: dict[
     ])
     if protective_disabled:
         lines = [line for line in lines if not line.startswith("保护性回补：")]
-        lines.append("上涨处理：不高价追回，允许暂时少持1手。")
+        lines.append("上涨处理：不高价追回，允许暂时少持仓。")
     subject = (
         f"反T回补区到达 {symbol.get('name') or symbol['code']}({symbol['code']}) 处理现有{decision.get('max_lots', 0)}手挂单"
         if action == "manage_existing_buyback" else

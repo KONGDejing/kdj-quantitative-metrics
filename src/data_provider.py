@@ -3,10 +3,12 @@ from __future__ import annotations
 import json
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from datetime import datetime, timedelta
 from math import isfinite
 from pathlib import Path
-from typing import Iterable, Optional
+from threading import Lock
+from typing import Callable, Iterable, Optional
 
 import pandas as pd
 import requests
@@ -16,6 +18,34 @@ from .trading_calendar import is_session_date
 
 # 回测日线本地缓存目录（实时源不可用时兜底，保证刷新结果一致）
 CACHE_DIR = Path(__file__).resolve().parent.parent / "cache"
+
+# Some AkShare endpoints have no caller-controlled timeout. Bound the wait
+# for live bars and let a slow provider recover between watchlist requests.
+_live_workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="live-kline")
+_retry_after: dict[str, float] = {}
+_retry_lock = Lock()
+_LIVE_WAIT_SECONDS = 6
+
+
+def _try_live_source(source: str, fetch: Callable[[], pd.DataFrame]) -> Optional[pd.DataFrame]:
+    with _retry_lock:
+        if time.monotonic() < _retry_after.get(source, 0):
+            return None
+    job = _live_workers.submit(fetch)
+    try:
+        data = job.result(timeout=_LIVE_WAIT_SECONDS)
+        if data is not None and not data.empty:
+            return data
+    except (FutureTimeout, requests.Timeout, requests.ConnectionError) as exc:
+        job.cancel()
+        # AkShare reports an explicit provider rate limit as a connection error.
+        delay = 600 if type(exc).__name__ == "Push2RateLimitError" else 120
+        with _retry_lock:
+            _retry_after[source] = max(_retry_after.get(source, 0), time.monotonic() + delay)
+        app_logger.warning("live K-line %s: %s, retry in %ds", source, type(exc).__name__, delay)
+    except Exception as exc:
+        app_logger.warning("live K-line provider failed: %s (%s)", source, type(exc).__name__)
+    return None
 
 
 def _normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
@@ -188,6 +218,82 @@ def _fetch_sina_minute(symbol: str, period: str) -> pd.DataFrame:
     return data
 
 
+def _fetch_tencent_minute(symbol: str, period: str, *, now: Optional[datetime] = None) -> pd.DataFrame:
+    """Tencent labels each five-minute bar with its Shanghai session end time."""
+    if period not in {"5", "10"}:
+        raise ValueError("腾讯分钟备用源只支持5和10分钟")
+    market_symbol = _tencent_symbol(symbol)
+    response = requests.get(
+        "https://ifzq.gtimg.cn/appstock/app/kline/mkline",
+        params={"param": f"{market_symbol},m5,,480"},
+        headers={"User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/"},
+        timeout=(7, 10),
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, dict) or payload.get("code", 0) != 0:
+        raise ValueError("腾讯分钟行情接口返回错误")
+    rows = ((payload.get("data") or {}).get(market_symbol) or {}).get("m5") or []
+    current = now or datetime.now()
+    bars = {}
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) < 6 or not re.fullmatch(r"\d{12}", str(row[0])):
+            continue
+        try:
+            stamp = datetime.strptime(str(row[0]), "%Y%m%d%H%M")
+            opening, close, high, low, volume = map(float, row[1:6])
+        except (ValueError, TypeError):
+            continue
+        clock = stamp.hour * 100 + stamp.minute
+        if stamp.minute % 5 or not (935 <= clock <= 1130 or 1305 <= clock <= 1500):
+            continue
+        if stamp > current + timedelta(minutes=5):
+            continue
+        if not all(isfinite(v) for v in (opening, close, high, low, volume)):
+            continue
+        if not (0 < low <= min(opening, close) <= max(opening, close) <= high) or volume < 0:
+            continue
+        bars[stamp] = (opening, close, high, low, volume)
+
+    last_stamp = max(bars, default=None)
+    output = []
+    for stamp in sorted(bars):
+        opening, close, high, low, volume = bars[stamp]
+        end = stamp
+        if period == "10":
+            # Only :05 and :15 etc. can start a pair. This avoids bridging a
+            # missing half, the lunch break or a trading-day boundary.
+            if stamp.minute % 10 != 5:
+                continue
+            end = stamp + timedelta(minutes=5)
+            if end in bars:
+                _, close, second_high, second_low, second_volume = bars[end]
+                high = max(high, second_high)
+                low = min(low, second_low)
+                volume += second_volume
+            elif end <= current or stamp != last_stamp:
+                continue
+        output.append((end.strftime("%Y-%m-%d %H:%M:%S"), opening, close, high, low, volume))
+
+    if not output:
+        raise ValueError("腾讯未返回有效的分钟线")
+    # Allow for publication delay, then require the last completed candle.
+    # A previous session's data must not stand in for today's live prices.
+    if is_session_date(current):
+        as_of = current - timedelta(seconds=15)
+        floor = as_of.replace(minute=as_of.minute // int(period) * int(period), second=0, microsecond=0)
+        if floor.date() == current.date() and (floor.hour, floor.minute) > (9, 30):
+            if (11, 30) < (floor.hour, floor.minute) <= (13, 0):
+                floor = floor.replace(hour=11, minute=30)
+            elif floor.hour >= 15:
+                floor = floor.replace(hour=15, minute=0)
+            if floor.strftime("%Y-%m-%d %H:%M:%S") not in {row[0] for row in output}:
+                raise ValueError("腾讯分钟线缺少最近一根已结束的K线")
+    data = pd.DataFrame(output, columns=["datetime", "open", "close", "high", "low", "volume"])
+    data.attrs["data_source"] = "tencent_5m" if period == "5" else "tencent_5m_to_10m"
+    return data
+
+
 def _fetch_sina_daily(symbol: str, datalen: int = 1023) -> pd.DataFrame:
     url = "https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketData.getKLineData"
     response = requests.get(
@@ -247,39 +353,54 @@ def _today_only(data: pd.DataFrame) -> pd.DataFrame:
 def _fetch_daily(ak, symbol: str) -> pd.DataFrame:
     try:
         data = ak.index_zh_a_hist(symbol=symbol, period="daily")
+    except (requests.ConnectionError, requests.Timeout):
+        raise  # The stock API would immediately retry the same unavailable host.
     except Exception:
         data = ak.stock_zh_a_hist(symbol=symbol, period="daily", adjust="")
     data.attrs["data_source"] = "akshare_daily"
     return data
 
 
-def _fetch_minute(ak, symbol: str, period: str, start_date: datetime, end_date: datetime) -> pd.DataFrame:
+def _fetch_eastmoney_minute(ak, symbol: str, period: str, start_date: datetime, end_date: datetime) -> pd.DataFrame:
     start = start_date.strftime("%Y-%m-%d %H:%M:%S")
     end = end_date.strftime("%Y-%m-%d %H:%M:%S")
     try:
         return ak.index_zh_a_hist_min_em(symbol=symbol, period=period, start_date=start, end_date=end)
+    except (requests.ConnectionError, requests.Timeout):
+        raise
     except Exception as exc:
-        app_logger.warning("akshare index minute failed, fallback stock api: symbol=%s period=%s error=%s", symbol, period, exc)
-    try:
-        return ak.stock_zh_a_hist_min_em(symbol=symbol, period=period, start_date=start, end_date=end, adjust="")
-    except Exception as exc:
-        app_logger.warning("akshare stock minute failed, fallback sina api: symbol=%s period=%s error=%s", symbol, period, exc)
-        return _fetch_sina_minute(symbol, period)
+        app_logger.warning("akshare index minute failed, fallback stock api: symbol=%s period=%s error=%s",
+                           symbol, period, type(exc).__name__)
+    return ak.stock_zh_a_hist_min_em(symbol=symbol, period=period, start_date=start, end_date=end, adjust="")
+
+
+def _fetch_minute(ak, symbol: str, period: str, start_date: datetime, end_date: datetime) -> pd.DataFrame:
+    def eastmoney():
+        return _fetch_eastmoney_minute(ak, symbol, period, start_date, end_date)
+
+    if period not in {"5", "10"}:
+        try:
+            return eastmoney()
+        except Exception:
+            return _fetch_sina_minute(symbol, period)
+    raw = _try_live_source("eastmoney", eastmoney)
+    if raw is None:
+        raw = _try_live_source("sina", lambda: _fetch_sina_minute(symbol, period))
+    if raw is None:
+        raw = _fetch_tencent_minute(symbol, period)
+        app_logger.info("live minute fallback: %s %s", symbol, raw.attrs["data_source"])
+    return raw
 
 
 def fetch_kline(symbol: str, timeframe: str) -> pd.DataFrame:
     import akshare as ak
 
     if timeframe == "1d":
-        try:
-            raw = _fetch_daily(ak, symbol)
-        except Exception as exc:
-            app_logger.warning("akshare daily failed, fallback sina api: symbol=%s error=%s", symbol, exc)
-            try:
-                raw = _fetch_sina_daily(symbol, datalen=120)
-            except Exception as sina_exc:
-                app_logger.warning("sina daily failed, fallback tencent api: symbol=%s error=%s", symbol, sina_exc)
-                raw = _fetch_tencent_daily(symbol, datalen=120)
+        raw = _try_live_source("eastmoney", lambda: _fetch_daily(ak, symbol))
+        if raw is None:
+            raw = _try_live_source("sina", lambda: _fetch_sina_daily(symbol, datalen=120))
+        if raw is None:
+            raw = _fetch_tencent_daily(symbol, datalen=120)
         source = str(raw.attrs.get("data_source") or "unknown_daily")
         result = filter_confirmed_daily(_normalize_columns(raw)).tail(120).reset_index(drop=True)
         result.attrs["data_source"] = source
@@ -297,7 +418,9 @@ def fetch_kline(symbol: str, timeframe: str) -> pd.DataFrame:
                 fallbacks.append(("tencent_daily", lambda: _fetch_tencent_daily(symbol, datalen=120)))
             for fallback_name, fetcher in fallbacks:
                 try:
-                    candidate_raw = fetcher()
+                    candidate_raw = _try_live_source("sina", fetcher) if fallback_name == "sina_daily" else fetcher()
+                    if candidate_raw is None:
+                        continue
                     candidate = filter_confirmed_daily(_normalize_columns(candidate_raw)).tail(120).reset_index(drop=True)
                     candidate_day = str(candidate.iloc[-1].get("date") or "")[:10] if not candidate.empty else ""
                     if candidate_day == expected_day:

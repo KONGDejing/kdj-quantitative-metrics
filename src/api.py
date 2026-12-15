@@ -15,6 +15,7 @@ from typing import Optional
 from .config import WEB_DIR
 from .runner import monitor_loop, run_once
 from .live_quotes import quote_loop
+from .mac_network import domestic_routes
 from .state import DuplicateTradeError, TradePreviewChanged, state
 from .account_context import OWNER, account_scope
 from .accounts import multi_account_enabled
@@ -35,13 +36,14 @@ class TradeCorrectionPayload(BaseModel):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    tasks = [asyncio.create_task(monitor_loop()), asyncio.create_task(quote_loop())]
-    try:
-        yield
-    finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+    with domestic_routes():
+        tasks = [asyncio.create_task(monitor_loop()), asyncio.create_task(quote_loop())]
+        try:
+            yield
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 app = FastAPI(title="KDJ Quantitative Metrics", lifespan=lifespan)

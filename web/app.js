@@ -462,6 +462,13 @@ function decisionPct(value) {
   return value === null || value === undefined ? "-" : `${(Number(value) * 100).toFixed(2)}%`;
 }
 
+function buybackRangeText(price, current) {
+  const high = price.profit_buyback.toFixed(2);
+  const note = current != null && current < price.buyback_reference_low
+    ? "已低于区间" : `${high} 元及以下提醒`;
+  return `回补参考区间 ${price.buyback_reference_low.toFixed(2)}–${high} 元，${note}`;
+}
+
 async function renderDecisionPlan(symbol) {
   const container = document.getElementById("decision-plan");
   if (!container || !symbol) return;
@@ -475,6 +482,7 @@ async function renderDecisionPlan(symbol) {
     const reverseDecision = reverseT.decision || {};
     const reverseRule = reverseT.rule || {};
     const reversePrice = reverseT.price_plan || {};
+    const reverseClose = reverseT.signal?.close;
     const pendingOrders = (plan.facts || {}).pending_orders || [];
     const pendingOrderText = pendingOrders.map((order) => {
       const side = order.side === "buy" ? "买入" : "卖出";
@@ -503,6 +511,8 @@ async function renderDecisionPlan(symbol) {
       : price && price.execution === "next_session_open" ? "下一交易时段开盘" : "无有效挂单价位";
     const displayPriceText = price && price.execution === "existing_limit_order"
       ? `已有${price.price.toFixed(2)}元买入${price.lots}手挂单，条件失效须复核，不重复下单`
+      : price?.buyback_reference_low != null
+        ? buybackRangeText(price, reverseClose)
       : price && price.profit_buyback !== undefined && price.protective_buyback === undefined
         ? `只在${price.profit_buyback.toFixed(2)}元盈利回补；上涨时不高价追回`
       : price && price.profit_buyback !== undefined
@@ -518,8 +528,12 @@ async function renderDecisionPlan(symbol) {
       protective_buyback: "保护性回补",
       review: "人工复核",
     }[reverseDecision.action] || reverseDecision.action || "-";
+    const rangeText = reversePrice.buyback_reference_low != null
+      ? buybackRangeText(reversePrice, reverseClose) : "";
     const reversePriceText = reversePrice.execution === "existing_limit_buy"
-      ? `回补提醒位 ${reversePrice.profit_buyback.toFixed(2)} 元；实挂 ${reversePrice.existing_order_price.toFixed(2)} 元 × ${reversePrice.lots} 手，不重复挂单`
+      ? `${rangeText || "回补提醒位 " + reversePrice.profit_buyback.toFixed(2) + " 元"}；实挂 ${reversePrice.existing_order_price.toFixed(2)} 元 × ${reversePrice.lots} 手，不重复挂单`
+      : rangeText
+      ? rangeText
       : reversePrice.buyback_review
       ? `卖出约${reversePrice.sell_limit.toFixed(2)}，${reversePrice.expected_buyback.toFixed(2)}元仅到价观察；${reversePrice.buyback_review}`
       : reversePrice.sell_limit !== undefined && reversePrice.protective_buyback === undefined
